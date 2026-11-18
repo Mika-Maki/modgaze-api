@@ -2,6 +2,7 @@ import { PROTOCOLS, upstreamURL } from './router.mjs';
 import { assertProtocol } from './admin-keys.mjs';
 import { groupById, httpError, resolvedGroupById } from './admin-store.mjs';
 import { secretRedactor } from './secrets.mjs';
+import { cleanResponseJSON } from './response-privacy.mjs';
 import { catalogHeaders, catalogURL } from './admin-discovery.mjs';
 
 async function readLimited(response, limit, { requireComplete = false } = {}) {
@@ -26,6 +27,18 @@ async function readLimited(response, limit, { requireComplete = false } = {}) {
     if (requireComplete) throw error;
   } finally { reader.releaseLock(); }
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk))).toString('utf8');
+}
+
+// Only show complete JSON. Truncated JSON, event streams and upstream HTML
+// errors cannot be safely filtered using the response schema.
+async function probePreview(response, redact) {
+  try {
+    const body = await readLimited(response, 256 * 1024, { requireComplete: true });
+    const clean = cleanResponseJSON(body);
+    return clean === null ? '' : redact.text(clean);
+  } catch {
+    return '';
+  }
 }
 
 // Build one native request for both the local and direct-upstream test panels.
@@ -101,11 +114,11 @@ export function createGroupTest({ store }) {
       const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
       return { ok: false, status: 0, latencyMs: Date.now() - started, error: timedOut ? '请求超时（30s）' : '上游连接失败', protocol, baseURL: route.baseURL, mode };
     }
-    const snippet = redact.text(await readLimited(response, 256 * 1024)).slice(0, 800);
+    const snippet = (await probePreview(response, redact)).slice(0, 800);
     return {
       ok: response.ok, status: response.status, latencyMs: Date.now() - started,
       endpoint: endpoint.pathname + endpoint.search, baseURL: route.baseURL, protocol, mode,
-      contentType: response.headers.get('content-type'), snippet,
+      contentType: /^(application\/json|text\/event-stream|text\/plain|text\/html)(?:\s*;|$)/i.exec(response.headers.get('content-type') ?? '')?.[1].toLowerCase() ?? null, snippet,
     };
   };
 }
@@ -182,7 +195,7 @@ export function createRouterTest({ routerPort }) {
       const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
       return { ok: false, status: 0, latencyMs: Date.now() - started, error: timedOut ? '请求超时（30s）' : '上游连接失败', mode, protocol };
     }
-    const text = redact.text(await readLimited(response, 256 * 1024));
+    const text = await probePreview(response, redact);
     let models;
     if (mode === 'models' && response.ok) {
       try {

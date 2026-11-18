@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { Transform } from 'node:stream';
+import { redactFernet } from './response-privacy.mjs';
 
 const FIELD_DEFAULTS = Object.freeze({
   requestIp: true, inputTokens: true, outputTokens: true, systemPrompt: false,
@@ -243,7 +244,7 @@ export function extractSystemPrompt(parsed, protocol) {
       }
     }
   }
-  return parts.length ? parts.join('\n') : null;
+  return parts.length ? redactFernet(parts.join('\n')) : null;
 }
 
 // Process-local only. key must already be a caller fingerprint, never a raw key.

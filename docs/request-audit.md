@@ -32,7 +32,7 @@
 
 - **Request IP**：请求来源 IP，按下述可信代理规则解析；页面按此 IP 分类、汇总请求数和错误数，并展开查看详情。关闭后历史内存中的 IP 也移除，页面不再按 IP 分组。
 - **Input / Output / Reasoning Token**：采集上游实际返回的 usage，不按文本估算。支持 Chat Completions、Responses、Anthropic Messages 的 JSON / SSE，含 gzip、deflate、br 解压后的响应。Anthropic 分阶段 usage 合并，累计值不重复相加。未返回的字段显示 `—`，明确返回零才显示 `0`。
-- **System Prompt**：提取实际发送请求（含模型 defaults）中的 system / developer 文本、Responses instructions 或 Anthropic system；不记录用户对话正文或图片内容。已配置的凭证会脱敏，随后截取到字符上限；这不改变上游请求本身。
+- **System Prompt**：提取实际发送请求（含模型 defaults）中的 system / developer 文本、Responses instructions 或 Anthropic system；不记录用户对话正文或图片内容。已配置的凭证和识别出的 Fernet 格式密文会先脱敏，再截取到字符上限；这不改变上游请求本身。
 - **Model / Group**：本地模型 ID 与分组 ID；上游模型映射不改变这里的本地 Model。
 - **Key**：已认证客户端凭证 SHA-256 的前 16 位指纹，可与管理台 Key ID 关联；不记录原始 Key 或上游凭证。认证失败不保存提交的凭证。
 

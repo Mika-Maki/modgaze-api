@@ -7,6 +7,7 @@ import { normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } f
 import { createResponseScope, createResponseObserver } from './response-scope.mjs';
 import { createGunzip, createBrotliDecompress, createUnzip } from 'node:zlib';
 import { secretRedactor, createReplacementStream } from './secrets.mjs';
+import { redactFernet, responsePrivacyStream, fernetTextStream } from './response-privacy.mjs';
 import { structuredErrorAlias } from './error-alias.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
 import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
@@ -332,7 +333,7 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       const excluded = new Set(String(upstream.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
       for (const [name, value] of Object.entries(upstream.headers)) {
         if (HOP.has(name) || excluded.has(name) || ['set-cookie', 'location', 'server', 'x-powered-by', 'via'].includes(name) || value === undefined) continue;
-        if (['content-type', 'content-encoding', 'retry-after', 'request-id', 'x-request-id', 'openai-processing-ms', 'openai-version'].includes(name) || name.startsWith('x-ratelimit-') || name.startsWith('anthropic-ratelimit-')) responseHeaders[name] = Array.isArray(value) ? value.map(v => redact.text(v)) : redact.text(value);
+        if (['content-type', 'content-encoding', 'retry-after', 'request-id', 'x-request-id', 'openai-processing-ms', 'openai-version'].includes(name) || name.startsWith('x-ratelimit-') || name.startsWith('anthropic-ratelimit-')) responseHeaders[name] = Array.isArray(value) ? value.map(v => redactFernet(redact.text(v))) : redactFernet(redact.text(value));
       }
       const encoding = String(upstream.headers['content-encoding'] ?? 'identity').toLowerCase();
       const decoders = [];
@@ -354,9 +355,11 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       } });
       const observers = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(String(upstream.headers['content-type'] ?? ''), observeId)] : [];
       if (observeUsage) observers.push(createAuditObserver(String(upstream.headers['content-type'] ?? ''), observeUsage, { tokenUsage: true, protocol }));
+      const contentType = String(upstream.headers['content-type'] ?? '');
+      const privacy = responsePrivacyStream(contentType, config.maxResponseBytes) ??
+        (upstream.statusCode >= 400 || /^text\//i.test(contentType.trim()) ? fernetTextStream() : null);
       const alias = [redact.stream()];
       if (upstream.statusCode >= 400 && model?.upstreamModel && model.upstreamModel !== model.id) {
-        const contentType = String(upstream.headers['content-type'] ?? '');
         const json = /^(?:application\/(?:[a-z0-9.+-]+\+)?json|text\/event-stream)(?:[ \t]*;|$)/i.test(contentType.trim());
         // Mask original credentials before alias substitution can alter them.
         // The final redactor also masks credentials introduced by an alias.
@@ -368,7 +371,7 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       res.writeHead(upstream.statusCode, responseHeaders);
       res.flushHeaders();
       // Transform/pipeline preserve SSE streaming and propagate client backpressure.
-      pipeline(upstream, ...decoders, guard, ...observers, ...alias, res, error => {
+      pipeline(upstream, ...decoders, guard, ...(privacy ? [privacy] : []), ...observers, ...alias, res, error => {
         if (error && !finished && !res.writableFinished && !req.aborted) markError(fail(502, 'Upstream response interrupted', 'api_error'));
         if (!error && upstream.statusCode >= 200 && upstream.statusCode < 300) deleted?.();
         finish();

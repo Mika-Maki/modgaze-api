@@ -1,6 +1,7 @@
 import { PROTOCOLS, upstreamURL } from './router.mjs';
 import { HttpError, httpError } from './admin-store.mjs';
 import { secretRedactor } from './secrets.mjs';
+import { redactFernet } from './response-privacy.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const unsafeKeys = new Set(['__proto__', 'prototype', 'constructor']);
@@ -180,7 +181,8 @@ export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAut
     if (!candidates.some(item => item.endpoint.href === endpoint.href && JSON.stringify(item.headers) === JSON.stringify(headers))) candidates.push({ endpoint, headers });
   }
   let index = 0, { endpoint, headers } = candidates[0];
-  const redact = secretRedactor([key, ...privateKeys]);
+  const credentials = secretRedactor([key, ...privateKeys]);
+  const redact = text => credentials.text(redactFernet(text));
   const models = new Map();
   const pages = new Set();
   let page = endpoint;
@@ -207,7 +209,7 @@ export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAut
       const parsed = parseDiscoveredModels(payload);
       skipped += parsed.skipped;
       for (const model of parsed.models) {
-        if (redact.text(model.id) !== model.id) { skipped++; continue; }
+        if (redact(model.id) !== model.id) { skipped++; continue; }
         if (!models.has(model.id)) models.set(model.id, model);
         if (models.size > maxModels) throw httpError(502, '上游模型数量过多，请手动添加模型');
       }
@@ -228,9 +230,9 @@ export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAut
   // Whitelist metadata, then redact even an upstream that echoes credentials
   // in a model ID or display name. Raw bodies and network errors never escape.
   const redactValue = value => {
-    if (typeof value === 'string') return redact.text(value);
+    if (typeof value === 'string') return redact(value);
     if (Array.isArray(value)) return value.map(redactValue);
-    if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([name, child]) => [redact.text(name), redactValue(child)]));
+    if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([name, child]) => [redact(name), redactValue(child)]));
     return value;
   };
   result.models = result.models.map(model => Object.fromEntries(Object.entries(model).map(([name, value]) => [name, redactValue(value)])));

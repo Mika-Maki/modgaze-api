@@ -364,7 +364,7 @@ check('response limit is cumulative across separately delivered legal-sized chun
   let stream;
   const firstChunk = deferred();
   const f = await fixture(t, config => { config.maxResponseBytes = 64; }, (req, res) => {
-    stream = res; res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('x'.repeat(48));
+    stream = res; res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(': ' + 'x'.repeat(44) + '\n\n');
   });
   const pending = request(f.origin, undefined, { body: payload({ stream: true }), allowAbort: true, onData: firstChunk.resolve });
   await firstChunk.promise; stream.end('x'.repeat(48));
