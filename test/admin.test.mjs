@@ -369,3 +369,43 @@ test('first-time setup requires a loopback Host header even behind a local tunne
   const local = await attempt('127.0.0.1:' + port);
   assert.equal(local.status, 200, local.text);
 });
+
+test('model options round trip through the admin API without publishing private settings or key material', async t => {
+  const f = await setup(t);
+  f.session.csrf = (await f.request('/api/auth/setup', { method: 'POST', body: { password: 'admin-test-password-123' }, csrf: false })).json.csrfToken;
+  const envName = 'MODGAZE_TEST_MODEL_FERNET_KEY';
+  const before = process.env[envName];
+  process.env[envName] = Buffer.alloc(32, 19).toString('base64url') + '=';
+  t.after(() => { if (before === undefined) delete process.env[envName]; else process.env[envName] = before; });
+  const options = { systemPrompt: '\nline one\nline two </textarea>\n', responseCompatibility: true, fernetKeyEnv: envName };
+  const target = '/api/groups/smoke/models';
+  const create = await f.request(target, { method: 'POST', body: { model: { id: 'custom', ...options } } });
+  assert.equal(create.status, 200);
+  const find = async () => (await f.request('/api/state')).json.groups[0].models.find(m => m.id === 'custom');
+  const getOptions = model => Object.fromEntries(Object.keys(options).map(k => [k,model[k]]));
+  assert.deepEqual(getOptions(await find()), options);
+  const raw = await readFile(f.configPath, 'utf8');
+  assert.deepEqual(getOptions(JSON.parse(raw).groups[0].models[1]), options);
+  assert.ok(!raw.includes(process.env[envName]));
+  const {createRouter,compileConfig} = await import('../src/router.mjs');
+  for (const invalid of [{systemPrompt: {}},{systemPrompt: 'x'.repeat(65537)},{responseCompatibility: 'false'},{fernetKeyEnv: process.env[envName]},{fernetKey: 'inline-not-supported'}]) {
+    const reject = await f.request(target + '/custom', { method: 'PATCH', body: invalid });
+    assert.equal(reject.status, 400);
+    const bad = JSON.parse(raw); Object.assign(bad.groups[0].models[1], invalid);
+    assert.throws(() => compileConfig(bad));
+  }
+  const server = createRouter(JSON.parse(raw));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  try {
+    for (const path of ['/v1/models','/v1/models/custom']) {
+      const res = await fetch('http://127.0.0.1:'+server.address().port+path, { headers: { authorization: 'Bearer '+CLIENT_KEY } });
+      assert.equal(res.status,200); const data = await res.json(); const model = path.endsWith('custom') ? data : data.data.find(m => m.id==='custom');
+      for (const k of Object.keys(options)) assert.equal(Object.hasOwn(model,k),false);
+      const text = JSON.stringify(data); for (const value of [envName, 'line one', process.env[envName]]) assert.ok(!text.includes(value));
+    }
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  const patch = body => f.request(target + '/custom', { method: 'PATCH', body });
+  assert.equal((await patch({ name:'rename only' })).status,200); assert.deepEqual(getOptions(await find()), options);
+  assert.equal((await patch({systemPrompt:'', responseCompatibility:false, fernetKeyEnv:null})).status,200);
+  assert.deepEqual(getOptions(await find()), {systemPrompt:null,responseCompatibility:false,fernetKeyEnv:null});
+});

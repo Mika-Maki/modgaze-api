@@ -1,8 +1,11 @@
+import { replyCompatibility } from './reply-compat.mjs';
+import { applyModelOptions } from './model-options.mjs';
 import http from 'node:http';
+import { callerInstructions, withModelSystemPrompt } from './model-system-prompt.mjs';
 import { applyReasoningPreset, hasReasoningPreset, reasoningMetadata } from './reasoning-presets.mjs';
 import https from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
-import { pipeline, Transform } from 'node:stream';
+import { pipeline, Transform, Writable } from 'node:stream';
 import { normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } from './rate-limit.mjs';
 import { createResponseScope, createResponseObserver } from './response-scope.mjs';
 import { createGunzip, createBrotliDecompress, createUnzip } from 'node:zlib';
@@ -101,6 +104,7 @@ export function compileConfig(input) {
     for (const model of group.models) {
       if (!object(model) || typeof model.id !== 'string' || !model.id || group.modelIndex.has(model.id)) throw new Error('Invalid or duplicate model id');
       if (model.supportedProtocols != null && (!Array.isArray(model.supportedProtocols) || model.supportedProtocols.some(p => !PROTOCOLS.includes(p)))) throw new Error('Invalid supportedProtocols');
+      applyModelOptions(model, model);
       if (model.reasoningPreset != null && !hasReasoningPreset(model.reasoningPreset)) throw new Error('Unknown reasoningPreset');
       if (model.maxInputTokens != null) positive(model.maxInputTokens, undefined, 'maxInputTokens');
       if (model.maxOutputTokens != null) positive(model.maxOutputTokens, undefined, 'maxOutputTokens');
@@ -292,7 +296,7 @@ function validateReferences(parsed, protocol, allowPrevious, checkPrevious) {
   }
 }
 
-function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, observeId, deleted, markError, observeUsage }) {
+function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage }) {
   return new Promise(resolve => {
     const headers = { 'accept-encoding': 'identity' };
     const connectionHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
@@ -353,10 +357,14 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
           markError(error); callback(error);
         } else callback(null, chunk);
       } });
-      const observers = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(String(upstream.headers['content-type'] ?? ''), observeId)] : [];
-      if (observeUsage) observers.push(createAuditObserver(String(upstream.headers['content-type'] ?? ''), observeUsage, { tokenUsage: true, protocol }));
-      const contentType = String(upstream.headers['content-type'] ?? '');
-      const privacy = responsePrivacyStream(contentType, config.maxResponseBytes) ??
+      const media = String(upstream.headers['content-type'] ?? '');
+      const creation = req.method === 'POST' && ['/v1/responses','/v1/chat/completions'].includes(req.url.split('?')[0]);
+      const compat = creation && model?.responseCompatibility === true && upstream.statusCode >= 200 && upstream.statusCode < 300 ? replyCompatibility({protocol, model, contentType:media, streamRequested:body && JSON.parse(body).stream === true}) : null;
+      const contentType = compat?.contentType ?? media;
+      if (compat) responseHeaders['content-type'] = contentType;
+      const observers = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(contentType, observeId)] : [];
+      if (observeUsage) observers.push(createAuditObserver(contentType, observeUsage, { tokenUsage: true, protocol }));
+      const privacy = responsePrivacyStream(contentType, config.maxResponseBytes, instructionsEcho) ??
         (upstream.statusCode >= 400 || /^text\//i.test(contentType.trim()) ? fernetTextStream() : null);
       const alias = [redact.stream()];
       if (upstream.statusCode >= 400 && model?.upstreamModel && model.upstreamModel !== model.id) {
@@ -368,11 +376,22 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       }
       responseHeaders['cache-control'] = 'no-store';
       responseHeaders['x-accel-buffering'] = 'no';
-      res.writeHead(upstream.statusCode, responseHeaders);
-      res.flushHeaders();
-      // Transform/pipeline preserve SSE streaming and propagate client backpressure.
-      pipeline(upstream, ...decoders, guard, ...(privacy ? [privacy] : []), ...observers, ...alias, res, error => {
-        if (error && !finished && !res.writableFinished && !req.aborted) markError(fail(502, 'Upstream response interrupted', 'api_error'));
+      const startResponse = () => { if (!res.headersSent) res.writeHead(upstream.statusCode, responseHeaders); };
+      if (!compat) { startResponse(); res.flushHeaders(); }
+      // Delay headers for opt-in conversions so authentication failures can still return a real 502.
+      const sink = compat ? new Writable({write(chunk, _, done) { startResponse(); res.write(chunk, done); }}) : res;
+      pipeline(upstream, ...decoders, guard, ...(compat ? [compat.transform] : []), ...(privacy ? [privacy] : []), ...observers, ...alias, sink, error => {
+        if (compat && !finished && !req.aborted) {
+          if (error) {
+            const failure = fail(502, 'Unable to read upstream assistant reply', 'api_error');
+            markError(failure);
+            if (res.headersSent && contentType === 'text/event-stream') {
+              const entry = {type:'error',error:{type:'api_error',message:failure.message}};
+              res.end((protocol === 'responses' ? 'event: error\n' : '') + 'data: ' + JSON.stringify(entry) + '\n\n' + (protocol === 'chat' ? 'data: [DONE]\n\n' : ''));
+            } else sendError(res, failure, anthropic);
+          } else { startResponse(); res.end(); }
+        }
+        if (!compat && error && !finished && !res.writableFinished && !req.aborted) markError(fail(502, 'Upstream response interrupted', 'api_error'));
         if (!error && upstream.statusCode >= 200 && upstream.statusCode < 300) deleted?.();
         finish();
       });
@@ -521,11 +540,13 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
           }
         }
       }
+      let instructionsEcho;
       let resourceId;
       let route;
       if (!endpoint.needsModel) {
         resourceId = url.pathname.split('/')[3];
         const binding = responseScope.require(owner, resourceId);
+        instructionsEcho = binding.instructionsEcho;
         model = group.modelIndex.get(binding.modelId);
         modelId = model?.id ?? null;
         route = effectiveRoute(model, group, protocol);
@@ -543,7 +564,9 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         if (!endpoint.needsModel && Object.keys(parsed).length) throw fail(400, 'Response cancel does not accept request parameters');
         // Canonicalize validated JSON, including unchanged requests: duplicate
         // model/token/reference keys must not be interpreted differently upstream.
-        body = Buffer.from(JSON.stringify(parsed));
+        if (endpoint.needsModel && protocol === 'responses' && model.systemPrompt) instructionsEcho = callerInstructions(parsed.instructions);
+        const upstreamBody = endpoint.needsModel ? withModelSystemPrompt(parsed, model.systemPrompt, protocol, url.pathname) : parsed;
+        body = Buffer.from(JSON.stringify(upstreamBody));
         if (config.audit.enabled && config.audit.fields.systemPrompt) {
           const prompt = extractSystemPrompt(parsed, protocol);
           auditFields.systemPrompt = prompt == null ? null : redact.text(prompt).slice(0, config.audit.maxPromptChars);
@@ -564,14 +587,14 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         search = endpoint.action === 'streamGenerateContent' ? '?alt=sse' : '';
       }
       await proxy(req, res, upstreamURL(route.baseURL, path, search), body, route, group, key, protocol, config, anthropic, deadline, redact, {
-        owner, model, markError,
+        owner, model, instructionsEcho, markError,
         observeUsage: tokenUsageStore || (config.audit.enabled && ['inputTokens', 'outputTokens', 'reasoningTokens'].some(field => config.audit.fields[field])) ? usage => {
           observedUsage = usage;
           for (const field of ['inputTokens', 'outputTokens', 'reasoningTokens']) {
             if (config.audit.fields[field] && Object.hasOwn(usage, field)) auditFields[field] = usage[field];
           }
         } : undefined,
-        observeId: protocol === 'responses' && url.pathname === '/v1/responses' ? id => responseScope.remember(owner, id, { modelId: model.id, fingerprint }) : undefined,
+        observeId: protocol === 'responses' && url.pathname === '/v1/responses' ? id => responseScope.remember(owner, id, { modelId: model.id, fingerprint, instructionsEcho }) : undefined,
         deleted: resourceId && req.method === 'DELETE' ? () => responseScope.forget(owner, resourceId) : undefined,
       });
     } catch (error) { markError(error); req.resume(); sendError(res, error, anthropic); }

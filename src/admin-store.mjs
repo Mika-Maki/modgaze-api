@@ -1,3 +1,4 @@
+import { applyModelOptions } from './model-options.mjs';
 import { createHash } from 'node:crypto';
 import { hasReasoningPreset } from './reasoning-presets.mjs';
 import {
@@ -95,6 +96,9 @@ function sanitizeModel(model, group) {
     id: model.id,
     name: model.name ?? null,
     upstreamModel: model.upstreamModel ?? null,
+    systemPrompt: model.systemPrompt ?? null,
+    responseCompatibility: model.responseCompatibility ?? false,
+    fernetKeyEnv: model.fernetKeyEnv ?? null,
     contextWindow: model.contextWindow ?? null,
     maxInputTokens: model.maxInputTokens ?? null,
     maxOutputTokens: model.maxOutputTokens ?? null,
@@ -292,6 +296,7 @@ export function normalizeModel(body, existing = null) {
   if (body.id !== undefined) model.id = assertModelId(body.id);
   else if (!existing) throw httpError(400, '模型 ID 不能为空');
 
+  try { applyModelOptions(model, body); } catch (error) { throw httpError(400, error.message); }
   const optionalStrings = ['name', 'upstreamModel', 'metadataSource'];
   for (const field of optionalStrings) {
     if (body[field] === undefined) continue;

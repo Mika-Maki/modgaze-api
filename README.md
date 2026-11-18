@@ -181,10 +181,10 @@ npm run service:restart
 
 ## 原生参数、上下文与图片
 
-- 不裁剪 messages / input / system / instructions，也不创建隐藏系统提示词。完整会话、工具调用与结果、结构化输出、缓存控制、未知扩展字段按原生 JSON 透传。
+- 默认不注入系统提示词，也不裁剪 messages / input / system / instructions。管理员可为单个模型设置系统提示词并开启非标准回复兼容，见[配置及示例](docs/model-replies.md)。完整会话、工具调用与结果、结构化输出、缓存控制、未知扩展字段按原生 JSON 透传。
 - Chat 的 reasoning_effort、Responses 的 reasoning、Anthropic 的 thinking / output_config 原样转发，显式 null / false / 0 保留。不强制全局 high，不把某个模型的 max 当所有模型通用能力。
 - 图片支持各自协议的原生表示：Chat image_url（远端 URL / data URL）、Responses input_image、Anthropic image.source（base64 / URL）。路由器不下载图片、不转码、不剥离图片块；是否支持该输入由上游模型决定。
-- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应会过滤上游私有元数据：客户端不会收到 `codex.rate_limits` 或 `codex.response.metadata` 事件，其中的套餐、内部模型名和轮次状态也不会随事件返回。Fernet 格式的密文按敏感数据处理，不会原样返回；依赖原始加密推理内容做无状态续接的客户端需改用受支持的 `previous_response_id`。公开的文本增量、工具参数、usage 和结束帧保留。响应仍受解压后体积和超时限制，HTTP 4xx/5xx 中的当前 upstreamModel 会还原为本地模型名。HTTP 200 的 SSE 内部错误事件暂不做模型名还原。
+- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应会过滤上游私有元数据：客户端不会收到 `codex.rate_limits` 或 `codex.response.metadata` 事件，其中的套餐、内部模型名和轮次状态也不会随事件返回。开启回复兼容时，先用模型指定的密钥还原加密回复，再过滤无关密文；未开启时仍按敏感数据处理。依赖原始加密推理内容做无状态续接的客户端需改用受支持的 `previous_response_id`。公开的文本增量、工具参数、usage 和结束帧保留。响应仍受解压后体积和超时限制，HTTP 4xx/5xx 中的当前 upstreamModel 会还原为本地模型名。HTTP 200 的 SSE 内部错误事件暂不做模型名还原。
 - /v1/models 给出 context_window、max_output_tokens、input_modalities、reasoning_efforts、metadata_source、supported_endpoints。上下文容量是配置/本地适配器声明，**不是远端实测**；不会把容量误填成生成 max_tokens，不做估算 token 截断。
 - 模型编辑器提供 **OpenAI Standard**（off、low、medium、high、xhigh、max）和 **OpenAI Light**（无 xhigh）。选择并保存预设后，Responses 的 `reasoning.effort: "off"` 和 Chat Completions 的 `reasoning_effort: "off"` 都会在各自原字段改为 `"none"`；未指定不注入，其他显式值原样转发。预设不代表上游保证支持 `none`、`max` 或其他等级。旧版文本 `/v1/completions` 不提供原生思考字段，预设不对它转写。未启用预设的自定义 `reasoningEfforts` 仍仅作为目录声明。
 - Responses 生命周期和 previous_response_id 通过调用 Key、分组、创建时模型路由及上游凭据指纹校验所有权；不同 Key 不互读，未知对象返回 404。所有权账本仅在内存保留（最多 10000 条，1 小时），重启前/过期/淘汰对象拒绝访问；未实现归属映射的 conversation / item_reference 引用拒绝，不再直接透传。文件 ID、向量库 ID、已有容器、保存的 Prompt ID 和 Chat 音频 ID 等未记账上游资源引用也在转发前拒绝（403 / resource_reference_error）；内联文件/图片/音频、普通文本、工具 schema 与参数不受影响。Code Interpreter 仅允许无资源引用的显式 auto 容器。详见 [资源授权与部署加固](docs/security-limits.md#资源引用默认拒绝)。

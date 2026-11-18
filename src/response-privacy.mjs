@@ -1,4 +1,5 @@
 import { Transform } from 'node:stream';
+import { publicInstructions } from './model-system-prompt.mjs';
 import { StringDecoder } from 'node:string_decoder';
 
 const prefix = 'gAAAAA';
@@ -11,9 +12,9 @@ const omitted = Symbol('omitted');
 
 // Preserve the wire spelling of retained scalars, including large numbers and
 // duplicate keys. Inspect every member, even one shadowed by a later duplicate.
-export function cleanResponseJSON(source) {
+export function cleanResponseJSON(source, instructionsEcho) {
   JSON.parse(source); // Invalid input is never used as a fallback.
-  if (!suspect.test(source)) return source;
+  if (!instructionsEcho && !suspect.test(source)) return source;
   const tokens = /"(?:[^"\\]|\\.)*"|[^\s{},:\[\]"]+|[{},:\[\]]/gy;
   let at = 0;
   function take() {
@@ -46,7 +47,11 @@ export function cleanResponseJSON(source) {
       const valueStart = at - before.length;
       if (key === 'type' && before.startsWith('"') && privateType(JSON.parse(before))) internal = true;
       const name = key.toLowerCase();
-      const value = read(before, parent === 'codex' && name === 'response' ? 'codex.response' : name, depth + 1);
+      let value = read(before, parent === 'codex' && name === 'response' ? 'codex.response' : name, depth + 1);
+      if (instructionsEcho && name === 'instructions' && (depth === 0 || (depth === 1 && parent === 'response'))) {
+        const caller = publicInstructions(before.startsWith('"') ? JSON.parse(before) : null, instructionsEcho);
+        value = JSON.stringify(caller === null ? null : redactFernet(caller));
+      }
       const privateKey = privateType(name) || name.startsWith('x-codex-') ||
         (parent === 'codex' && name === 'rate_limits') || (parent === 'codex.response' && name === 'metadata') ||
         ((depth === 0 || parent === 'metadata' || parent === 'headers') && name === 'plan_type') ||
@@ -71,7 +76,7 @@ export function cleanResponseJSON(source) {
 }
 
 const mediaType = contentType => contentType.split(';',1)[0].trim().toLowerCase();
-export function responsePrivacyStream(contentType, maxBytes) {
+export function responsePrivacyStream(contentType, maxBytes, instructionsEcho) {
   const type = mediaType(contentType);
   const sse = type === 'text/event-stream';
   if (!sse && !/^application\/(?:[a-z0-9.+-]+\+)?json$/.test(type)) return null;
@@ -86,7 +91,7 @@ export function responsePrivacyStream(contentType, maxBytes) {
   function emit(self) {
     const frame = chunks.join(''); chunks = []; bytes = 0;
     if (!frame) return;
-    if (!sse) { const result = suspect.test(frame) ? cleanResponseJSON(frame) : frame; self.push(result ?? '{}'); return; }
+    if (!sse) { const result = (instructionsEcho || suspect.test(frame)) ? cleanResponseJSON(frame, instructionsEcho) : frame; self.push(result ?? '{}'); return; }
     const lines = frame.split(/\r\n|[\r\n]/), fields = [], data = [];
     for (const line of lines) {
       const colon = line.indexOf(':'), key = colon < 0 ? line : line.slice(0,colon);
@@ -98,8 +103,8 @@ export function responsePrivacyStream(contentType, maxBytes) {
     // Non-JSON keepalives and [DONE] are legal SSE payloads. Never echo a
     // malformed metadata-looking payload, even if it has no event header.
     let clean = raw;
-    if (suspect.test(raw) && raw.trimStart().match(/^[{["-]/)) {
-      try { clean = cleanResponseJSON(raw); } catch { return; }
+    if ((instructionsEcho || suspect.test(raw)) && raw.trimStart().match(/^[{["-]/)) {
+      try { clean = cleanResponseJSON(raw, instructionsEcho); } catch { return; }
     } else clean = redactFernet(raw);
     if (clean === null) return;
     if (raw === clean && redactFernet(frame) === frame) { self.push(frame); return true; }
