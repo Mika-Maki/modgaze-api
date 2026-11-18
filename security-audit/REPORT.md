@@ -34,7 +34,7 @@
 
 [verified] 在可遍历临时项目、umask0022下，tunnelup创建run=0755、日志=0644。启用audit/systemPrompt后，uid/gid65534可读合成System Prompt，同时读取0600配置得到EACCES。service使用预先存在0644日志时同样泄露。两次API请求均200/curl退出0，整体验证退出0。
 
-前提：上级目录可遍历、本机存在不可信账户、日志含敏感字段。不能据此宣称当前/root/amerge目录已发生泄露；本轮只在隔离副本证明该部署缺陷。System Prompt默认关闭、audit默认关闭。
+前提：上级目录可遍历、本机存在不可信账户、日志含敏感字段。不能据此宣称当前项目目录已发生泄露；本轮只在隔离副本证明该部署缺陷。System Prompt默认关闭、audit默认关闭。
 
 修复前复现：node security-audit/deployment-verified-repro.mjs 显示run=0755、log=0644且uid65534可读。修复后脚本断言run=0700、log=0600、其他UID读取EACCES，退出码0；未启动真实cloudflared或接触8787。
 

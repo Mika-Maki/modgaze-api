@@ -22,6 +22,13 @@ export function createSystemRoutes(context) {
 
   async function handle(req, res, url, parts) {
     const method = req.method;
+    if (parts.length === 3 && parts[1] === 'token-usage' && parts[2] === 'groups' && method === 'GET') {
+      if (!tokenUsageStore) throw httpError(503, 'Token 统计暂不可用');
+      const snapshot = await store.readVersioned();
+      const usage = await tokenUsageStore.groupsSnapshot({ groups: snapshot.raw.groups.map(({ id, groupUsageIdentity }) => ({ id, groupUsageIdentity })) });
+      sendJson(res, 200, { ok: true, usage });
+      return true;
+    }
     if (parts.length === 2) {
       if (parts[1] === 'state' && method === 'GET') { sendJson(res, 200, await statePayload()); return true; }
       if (parts[1] === 'stats' && method === 'GET') { sendJson(res, 200, { ok: true, now: Date.now(), configRevision: store.revision, stats: metrics.snapshot() }); return true; }

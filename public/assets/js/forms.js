@@ -6,6 +6,7 @@ import { loadState } from './data.js';
 import { enterApp } from './auth.js';
 import { navigate, showOffline } from './router.js';
 import { openSecretModal } from './dialogs.js';
+import { reasoningFromForm } from './reasoning.js';
 
 function value(fd, name) {
   const raw = fd.get(name);
@@ -145,18 +146,20 @@ export async function handleSubmit(event) {
   }
   if (kind === 'create-group') {
     await withForm(form, async () => {
+      await form.prepareModelDiscovery?.();
+      const fd = new FormData(form);
       const protocols = fd.getAll('protocols').filter(protocol => PROTOCOLS.includes(protocol));
       if (!protocols.length) throw new Error('请至少选择一个协议');
       const baseURL = value(fd, 'baseURL');
       if (!baseURL) throw new Error('请填写上游 Base URL');
-      const modelIds = listOf(fd.get('models'));
+      const modelIds = [...new Set(String(fd.get('models') || '').split(/\r?\n/).map(id => id.trim()).filter(Boolean))];
       if (!modelIds.length) throw new Error('至少添加一个模型 ID');
       const contextWindow = intOrNull(value(fd, 'contextWindow'));
       const maxOutputTokens = intOrNull(value(fd, 'maxOutputTokens'));
       const routes = {};
       for (const protocol of protocols) routes[protocol] = { baseURL, auth: PROTOCOL_AUTH[protocol] };
       const models = modelIds.map(id => {
-        const model = { id };
+        const model = { ...form.discoveredModels?.get(id), id };
         if (contextWindow) model.contextWindow = contextWindow;
         if (maxOutputTokens) model.maxOutputTokens = maxOutputTokens;
         return model;
@@ -258,9 +261,12 @@ export async function handleSubmit(event) {
         name: value(fd, 'name') || null,
         upstreamModel: value(fd, 'upstreamModel') || null,
         contextWindow: intOrNull(value(fd, 'contextWindow')),
+        maxInputTokens: intOrNull(value(fd, 'maxInputTokens')),
         maxOutputTokens: intOrNull(value(fd, 'maxOutputTokens')),
         input: listOf(fd.get('input')),
-        reasoningEfforts: jsonOrNull(fd.get('reasoningEfforts'), 'reasoningEfforts'),
+        ...reasoningFromForm(form),
+        supportedProtocols: fd.get('inheritProtocols') !== null ? null : fd.getAll('supportedProtocols').filter(p => PROTOCOLS.includes(p)),
+        ...(form.dataset.catalogSource ? { metadataSource: form.dataset.catalogSource } : {}),
         defaults: jsonOrNull(fd.get('defaults'), 'defaults'),
       };
       if (!body.input.length) body.input = null;

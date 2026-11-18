@@ -1,4 +1,4 @@
-import { formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
+import { formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
 /* ---------------- group detail ---------------- */
 function renderGroupDetailPage() {
   const group = findGroup(app.route.id);
@@ -48,9 +48,14 @@ function groupOverviewTab(group, stats) {
     '<div class="panel-body">' + (routeList ? '<div class="route-list">' + routeList + '</div>' : emptyState('还没有协议路由', '至少配置一个 chat / responses / messages 路由后，分组才能转发请求。', 'link', '添加路由', 'edit-route', { group: group.id, protocol: group.protocols[0] || 'chat' })) + '</div></section>' +
     '</div><div class="settings-stack">' +
     groupLimitsPanel(group) +
+    groupTokenPanel(group) +
     '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">分组脉冲</h2><p class="panel-sub">当前进程累计</p></div><span class="badge badge-cyan">' + icon('activity') + ' live</span></div><div class="panel-body"><div class="inline-stats"><div class="inline-stat"><b>' + fmtNum(stats.requests) + '</b><span>请求</span></div><div class="inline-stat"><b>' + fmtNum(stats.errors) + '</b><span>错误</span></div><div class="inline-stat"><b>' + errorRate + '</b><span>错误率</span></div></div><div class="divider" style="margin:16px 0"></div><div class="info-box">' + icon('key') + '<span>虚拟 Key 共 <b>' + group.virtualKeys.length + '</b> 个，直通 Key 共 <b>' + group.apiKeys.length + '</b> 个。虚拟 Key 会替换上游凭证；直通 Key 会原样发送到上游。</span></div></div></section>' +
     '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">备注</h2><p class="panel-sub">用途、限流或维护提示</p></div></div><div class="panel-body"><form class="note-editor" data-form="group-note" data-group="' + esc(group.id) + '"><textarea class="textarea" name="note" placeholder="例如：官方 aihub 通道，月预算 200，仅用于 Grok / Kimi…">' + esc(group.note || '') + '</textarea><div class="flex justify-between items-center gap-2"><span class="field-hint">保存在本地配置中，不会发送给上游。</span><button class="btn btn-sm" type="submit">' + icon('check') + ' 保存备注</button></div><div class="form-error" role="alert"></div></form></div></section>' +
     '</div></div>';
+}
+
+function groupTokenPanel(group) {
+  return '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">Token 用量</h2><p class="panel-sub">按分组 ID 累计，改名后重新统计 · 仅统计上游已返回的用量</p></div><span class="badge badge-cyan">' + icon('activity') + ' ledger</span></div><div class="panel-body" data-group-token-panel="' + esc(group.id) + '">' + renderGroupTokenUsage(group.id) + '</div></section>';
 }
 
 function groupLimitsPanel(group) {
@@ -66,9 +71,9 @@ function groupRoutesTab(group) {
   const cards = PROTOCOLS.map(function (protocol) {
     const route = group.routes ? group.routes[protocol] : null;
     if (!route) {
-      return '<div class="route-card unset"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge">未配置</span></div><div class="route-empty-copy">该分组目前不能通过 ' + PROTOCOL_LABEL[protocol] + ' 协议转发。添加后，使用此分组虚拟 Key 的客户端即可调用。</div><div class="route-card-foot"><span class="field-hint">' + (protocol === 'chat' ? 'POST /v1/chat/completions' : protocol === 'responses' ? 'POST /v1/responses' : 'POST /v1/messages') + '</span><button class="btn btn-sm" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '">' + icon('plus') + ' 添加</button></div></div>';
+      return '<div class="route-card unset"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge">未配置</span></div><div class="route-empty-copy">该分组目前不能通过 ' + PROTOCOL_LABEL[protocol] + ' 协议转发。添加后，使用此分组虚拟 Key 的客户端即可调用。</div><div class="route-card-foot"><span class="field-hint">' + ('POST ' + PROTOCOL_PATH[protocol]) + '</span><button class="btn btn-sm" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '">' + icon('plus') + ' 添加</button></div></div>';
     }
-    return '<div class="route-card"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge badge-green">' + icon('check') + ' 已配置</span></div><div><div class="field-label" style="margin-bottom:3px">Base URL</div><code>' + esc(route.baseURL) + '</code></div><div class="route-card-meta"><span class="badge">' + esc(route.auth) + '</span>' + (route.key ? '<span class="badge badge-purple">' + icon('key') + ' 路由级 Key</span>' : '<span class="badge">使用分组 Key</span>') + '</div><div class="route-card-foot"><span class="field-hint">' + (protocol === 'messages' ? 'x-api-key' : 'Bearer') + ' 鉴权</span><div class="card-actions"><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="编辑">' + icon('edit') + '</button><button class="icon-btn" data-action="delete-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="删除">' + icon('trash') + '</button></div></div></div>';
+    return '<div class="route-card"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge badge-green">' + icon('check') + ' 已配置</span></div><div><div class="field-label" style="margin-bottom:3px">Base URL</div><code>' + esc(route.baseURL) + '</code></div><div class="route-card-meta"><span class="badge">' + esc(route.auth) + '</span>' + (route.key ? '<span class="badge badge-purple">' + icon('key') + ' 路由级 Key</span>' : '<span class="badge">使用分组 Key</span>') + '</div><div class="route-card-foot"><span class="field-hint">' + esc(route.auth || PROTOCOL_AUTH[protocol]) + ' 鉴权</span><div class="card-actions"><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="编辑">' + icon('edit') + '</button><button class="icon-btn" data-action="delete-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="删除">' + icon('trash') + '</button></div></div></div>';
   }).join('');
   return '<div class="panel-head" style="padding:0 0 14px"><div><h2 class="panel-title">分组级路由</h2><p class="panel-sub">模型可以再覆盖这些目标，优先级：模型路由 &gt; 分组路由</p></div><div class="panel-actions"><button class="btn btn-sm btn-primary" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + esc((group.protocols || ['chat'])[0]) + '">' + icon('plus') + ' 添加 / 编辑路由</button></div></div>' +
     '<div class="route-grid">' + cards + '</div>' +
@@ -84,7 +89,7 @@ function formatTokens(value) {
 
 function groupModelsTab(group) {
   const rows = group.models.map(function (model) { return modelRow(group, model); }).join('');
-  const body = group.models.length ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>模型</th><th>上游名</th><th>上下文</th><th>最大输出</th><th>输入</th><th>协议</th><th>路由覆盖</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : emptyState('还没有模型', '添加客户端可见的模型 ID，路由器会按分组路由转发。', 'database', '添加模型', 'new-model', { group: group.id });
+  const body = group.models.length ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>模型</th><th>上游名</th><th>上下文</th><th>最大输入</th><th>最大输出</th><th>输入</th><th>协议</th><th>路由覆盖</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : emptyState('还没有模型', '添加客户端可见的模型 ID，路由器会按分组路由转发。', 'database', '添加模型', 'new-model', { group: group.id });
   return '<section class="panel"><div class="table-toolbar"><div><h2 class="panel-title">模型目录</h2><p class="panel-sub">客户端只能请求这里列出的模型。上下文与输出上限仅作为发现元数据。</p></div><div class="panel-actions"><button class="btn btn-sm" data-action="bulk-models" data-group="' + esc(group.id) + '">' + icon('upload') + ' 批量导入</button><button class="btn btn-sm btn-primary" data-action="new-model" data-group="' + esc(group.id) + '">' + icon('plus') + ' 添加模型</button></div></div>' + body + '<div class="panel-body" style="padding-top:0"><div class="info-box">' + icon('spark') + '<span>「∞」表示未声明上限，不是对上游实际能力的承诺。模型上下文与最大输出都是本地发现元数据，路由器不会截断请求或伪造 token 限制。</span></div></div></section>';
 }
 
@@ -94,6 +99,7 @@ function modelRow(group, model) {
   return '<tr data-model-row data-model-id="' + esc(model.id) + '"><td><div class="cell-title"><b>' + esc(model.name || model.id) + '</b><span>' + esc(model.id) + '</span></div></td>' +
     '<td class="mono">' + (model.upstreamModel ? esc(model.upstreamModel) : '<span class="faint">同 ID</span>') + '</td>' +
     '<td><span class="token-pill-inline" title="' + esc(model.contextWindow ?? '未声明') + '">' + esc(formatTokens(model.contextWindow)) + '</span></td>' +
+    '<td><span class="token-pill-inline" title="' + esc(model.maxInputTokens ?? '未声明') + '">' + esc(formatTokens(model.maxInputTokens)) + '</span></td>' +
     '<td><span class="token-pill-inline" title="' + esc(model.maxOutputTokens ?? '未声明') + '">' + esc(formatTokens(model.maxOutputTokens)) + '</span></td>' +
     '<td><div class="chip-row">' + inputTags + '</div></td>' +
     '<td><div class="chip-row">' + protoBadges(model.effectiveProtocols || []) + '</div></td>' +

@@ -3,9 +3,10 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 const icon = (name, extra = '') => '<svg class="icon ' + extra + '" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
-const PROTOCOLS = ['chat', 'responses', 'messages'];
-const PROTOCOL_LABEL = { chat: 'Chat', responses: 'Responses', messages: 'Messages' };
-const PROTOCOL_AUTH = { chat: 'bearer', responses: 'bearer', messages: 'x-api-key' };
+const PROTOCOL_LABEL = { chat: 'Chat', responses: 'Responses', messages: 'Messages', embeddings: 'Embeddings', images: 'Images', google: 'Google Gemini' };
+const PROTOCOLS = Object.keys(PROTOCOL_LABEL);
+const PROTOCOL_AUTH = { chat: 'bearer', responses: 'bearer', messages: 'x-api-key', embeddings: 'bearer', images: 'bearer', google: 'x-goog-api-key' };
+const PROTOCOL_PATH = { chat: '/v1/chat/completions', responses: '/v1/responses', messages: '/v1/messages', embeddings: '/v1/embeddings', images: '/v1/images/generations', google: '/v1beta/models/{model}:generateContent' };
 const AUDIT_LABELS = {
   'auth.login': '管理员登录', 'auth.logout': '退出登录', 'auth.login_failed': '登录失败',
   'auth.setup': '设置管理员密码', 'auth.password_change': '管理员密码变更',
@@ -31,6 +32,10 @@ const app = {
   tokenUsageSession: null,
   tokenUsageLoading: false,
   tokenUsageError: '',
+  groupTokenUsage: null,
+  groupTokenUsageSession: null,
+  groupTokenUsageLoading: false,
+  groupTokenUsageError: '',
   viewSequence: 0,
   csrf: null,
   auth: null,
@@ -131,6 +136,33 @@ const findKey = id => {
   return null;
 };
 const groupRequestStats = id => app.stats?.byGroup?.[id] || { requests: 0, errors: 0 };
+// Per-group token counters share the home dashboard format. Missing/unknown
+// components stay dashes instead of being estimated.
+const groupTokenUsageMeta = () => app.groupTokenUsageSession === app.csrf ? app.groupTokenUsage : null;
+const groupTokenUsageFor = id => groupTokenUsageMeta()?.groups?.[id] ?? null;
+const groupTokenAmount = (usage, period, field) => !usage || (field !== 'totalTokens' && usage[period].requests > 0 && usage[period].observed?.[field] === 0) ? '—' : fmtNum(usage[period][field]);
+function renderGroupTokenLine(id) {
+  const usage = groupTokenUsageFor(id);
+  if (!usage) return esc(app.groupTokenUsageLoading ? 'Token 载入中…' : app.groupTokenUsageError ? 'Token 暂不可用' : '暂无 Token 统计');
+  return 'Token 今日 ' + groupTokenAmount(usage, 'today', 'totalTokens') + ' · 累计 ' + groupTokenAmount(usage, 'total', 'totalTokens');
+}
+// Shared card markup for the home dashboard and per-group panels.
+function tokenUsageCards(usage) {
+  return [['today', 'DayToken', '今日'], ['total', 'TotalToken', '累计']].map(([period, label, description]) =>
+    '<div class="token-usage-card"><span class="token-usage-label">' + label + ' <small>' + description + '</small></span><strong>' + groupTokenAmount(usage, period, 'totalTokens') + '</strong><div class="token-usage-breakdown"><span>In <b>' + groupTokenAmount(usage, period, 'inputTokens') + '</b></span><span>Out <b>' + groupTokenAmount(usage, period, 'outputTokens') + '</b></span><span>Cached <b>' + groupTokenAmount(usage, period, 'cachedTokens') + '</b></span></div></div>'
+  ).join('');
+}
+function renderGroupTokenUsage(id) {
+  const usage = groupTokenUsageFor(id);
+  const cards = tokenUsageCards(usage);
+  const meta = groupTokenUsageMeta();
+  const state = app.groupTokenUsageLoading ? '正在刷新…' : app.groupTokenUsageError ? (usage ? '刷新失败，保留上次用量' : '暂时无法加载用量') : '';
+  return '<div class="token-usage-grid">' + cards + '</div><p class="token-usage-note">' + (meta ? esc(meta.day) + ' · 日界时区 ' + esc(meta.timeZone) + ' · ' : '') + '按分组累计上游已返回的用量；Total = In + Out，Cached 已含在 In 中。' + (state ? ' <span role="status">' + esc(state) + '</span>' : '') + '</p>';
+}
+function updateGroupTokenUsage() {
+  $$('[data-group-token-usage]').forEach(node => { node.innerHTML = renderGroupTokenLine(node.dataset.groupTokenUsage); });
+  $$('[data-group-token-panel]').forEach(node => { node.innerHTML = renderGroupTokenUsage(node.dataset.groupTokenPanel); });
+}
 const summary = () => app.data?.summary || {};
 const settings = () => app.data?.settings || {};
 const runtime = () => app.data?.runtime || {};
@@ -165,15 +197,16 @@ function retryAfterSeconds(raw) {
   const timestamp = Date.parse(text);
   return Number.isFinite(timestamp) ? Math.max(0, (timestamp - Date.now()) / 1000) : null;
 }
-async function api(path, { method = 'GET', body, csrf = true } = {}) {
+async function api(path, { method = 'GET', body, csrf = true, signal } = {}) {
   const session = app.csrf;
   const headers = { accept: 'application/json' };
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (csrf && method !== 'GET' && app.csrf) headers['x-csrf-token'] = app.csrf;
   let response;
   try {
-    response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });
+    response = await fetch(path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });
   } catch (error) {
+    if (signal?.aborted) throw error;
     const networkError = new Error('无法连接本地管理服务');
     networkError.network = true;
     throw networkError;
@@ -421,4 +454,4 @@ function applyKeyReveals() {
 }
 
 
-export { ADMIN_RATE_LIMIT_DEFAULTS, formatRateLimit, rateLimitField, groupRateLimitFields, retryAfterSeconds, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals };
+export { ADMIN_RATE_LIMIT_DEFAULTS, formatRateLimit, rateLimitField, groupRateLimitFields, retryAfterSeconds, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, tokenUsageCards, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals };

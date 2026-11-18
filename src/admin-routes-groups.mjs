@@ -8,7 +8,9 @@ import {
 import { addAccessKey, addGeneratedVirtualKey, assertProtocol, keyCount, modelFrom } from './admin-keys.mjs';
 import { normalizeGroupRateLimits } from './rate-limit.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
-import { normalizeTokenLimits } from './token-usage.mjs';
+import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
+import { discoverUpstreamModels } from './admin-discovery.mjs';
+import { probeModelProtocols } from './admin-probe.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -37,6 +39,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
       if (raw.groups.some(group => group.id === id)) throw httpError(409, '分组 ID 已存在：' + id);
       const group = {
         id,
+        groupUsageIdentity: 'gid:' + randomBytes(16).toString('hex'),
         name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : id,
         note: assertNote(body.note),
         enabled: body.enabled !== false,
@@ -72,6 +75,12 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
   async function handleGroups(req, res, parts, url) {
     const method = req.method;
     const id = parts[2] ?? '';
+    if (parts.length === 3 && id === 'discover' && method === 'POST') {
+      const body = await readJson(req, 16 * 1024);
+      const result = await discoverUpstreamModels(body);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
     if (parts.length === 3) {
       if (method === 'PATCH') {
         const body = await readJson(req);
@@ -81,6 +90,9 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           if (body.newId !== undefined) {
             const nextId = assertGroupId(body.newId);
             if (nextId !== id && raw.groups.some(item => item.id === nextId)) throw httpError(409, '新的分组 ID 已存在');
+            if (nextId !== id && !group.groupUsageIdentity) {
+              group.groupUsageIdentity = groupUsageIdentity(id) ?? 'gid:' + randomBytes(16).toString('hex');
+            }
             group.id = nextId;
             targetId = nextId;
           }
@@ -124,6 +136,36 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
     }
 
     if (parts.length === 4) {
+      if (parts[3] === 'discover' && method === 'POST') {
+        const body = await readJson(req, 16 * 1024);
+        if (!isObject(body) || Object.keys(body).some(field => field !== 'protocol')) throw httpError(400, '仅可指定已保存路由的 protocol，不能覆盖地址或密钥');
+        const { resolved } = await store.readVersioned();
+        const group = groupById(resolved, id);
+        const choices = PROTOCOLS.filter(protocol => group.routes?.[protocol]);
+        const protocol = body.protocol === undefined && choices.length === 1 ? choices[0] : body.protocol;
+        if (!choices.includes(protocol)) throw httpError(400, '请选择分组中已保存的协议路由');
+        const route = group.routes[protocol];
+        const key = route.upstreamApiKey ?? group.upstreamApiKey;
+        if (!key) throw httpError(400, '未配置上游 Key；管理台不会使用客户端 Key 进行模型发现');
+        const privateKeys = [group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []), ...Object.values(group.routes).map(r => r?.upstreamApiKey)].filter(secret => typeof secret === 'string');
+        const result = await discoverUpstreamModels({ baseURL: route.baseURL, upstreamApiKey: key, protocols: [protocol] }, { routeAuth: route.auth, privateKeys });
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+      if (parts[3] === 'probe-protocols' && method === 'POST') {
+        const body = await readJson(req, 16 * 1024);
+        const { resolved } = await store.readVersioned();
+        const group = groupById(resolved, id);
+        const abort = new AbortController();
+        const cancel = () => abort.abort();
+        res.once('close', cancel);
+        try {
+          if (res.destroyed) return;
+          const result = await probeModelProtocols(group, body, { signal: abort.signal });
+          if (!res.destroyed) sendJson(res, 200, { ok: true, ...result });
+        } finally { res.off('close', cancel); }
+        return;
+      }
       if (parts[3] === 'clone' && method === 'POST') {
         const body = await readJson(req);
         let newId;
@@ -133,6 +175,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           if (raw.groups.some(group => group.id === newId)) throw httpError(409, '目标分组 ID 已存在');
           const clone = structuredClone(source);
           clone.id = newId;
+          clone.groupUsageIdentity = 'gid:' + randomBytes(16).toString('hex');
           if (body.rateLimits !== undefined) {
             normalizeGroupRateLimits(body.rateLimits);
             clone.rateLimits = normalizeGroupRateLimits({ ...normalizeGroupRateLimits(source.rateLimits), ...body.rateLimits });

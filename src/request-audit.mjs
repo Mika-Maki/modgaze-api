@@ -79,6 +79,17 @@ export function resolveAuditIp(req, config) {
   return chain[0] ?? socket;
 }
 
+function googleUsage(parsed) {
+  const usage = parsed?.usageMetadata ?? parsed?.usage_metadata;
+  if (!plainObject(usage)) return {};
+  const fields = { inputTokens: usage.promptTokenCount ?? usage.prompt_token_count,
+    outputTokens: usage.candidatesTokenCount ?? usage.candidates_token_count,
+    cachedTokens: usage.cachedContentTokenCount ?? usage.cached_content_token_count,
+    reasoningTokens: usage.thoughtsTokenCount ?? usage.thoughts_token_count,
+    totalTokens: usage.totalTokenCount ?? usage.total_token_count };
+  return Object.fromEntries(Object.entries(fields).filter(([,count]) => Number.isSafeInteger(count) && count >= 0));
+}
+
 function usageFields(parsed) {
   if (!plainObject(parsed)) return {};
   const usage = parsed.response?.usage ?? parsed.message?.usage ?? parsed.usage;
@@ -139,7 +150,7 @@ export function createAuditObserver(contentType, onUsage, { tokenUsage = false, 
   function parse(text) {
     try {
       const parsed = JSON.parse(text);
-      const fields = tokenUsage ? tokenFields(parsed) : usageFields(parsed);
+      const fields = protocol === 'google' ? googleUsage(parsed) : tokenUsage ? tokenFields(parsed) : usageFields(parsed);
       if (!Object.keys(fields).length) return;
       latest = { ...latest, ...fields };
       onUsage?.({ ...latest });
@@ -217,7 +228,10 @@ function textParts(content) {
 export function extractSystemPrompt(parsed, protocol) {
   if (!plainObject(parsed)) return null;
   let parts = [];
-  if (protocol === 'messages' || protocol === 'anthropic') parts = textParts(parsed.system);
+  if (protocol === 'google') {
+    const content = parsed.systemInstruction ?? parsed.system_instruction;
+    parts = (Array.isArray(content?.parts) ? content.parts : []).map(p => p?.text).filter(text => typeof text === 'string' && text);
+  } else if (protocol === 'messages' || protocol === 'anthropic') parts = textParts(parsed.system);
   else if (protocol === 'chat' || protocol === 'responses') {
     if (protocol === 'responses') for (const text of textParts(parsed.instructions)) parts.push(text);
     const messages = protocol === 'chat' ? parsed.messages : parsed.input;

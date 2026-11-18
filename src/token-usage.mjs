@@ -30,6 +30,23 @@ function keyIdentity(keyId) {
   return keyId;
 }
 
+// Group counters share the same identity column as keys. The prefix keeps them
+// apart, and an unusable group name only skips group aggregation: request
+// accounting and quotas must keep working even for hand-edited configs.
+function legacyGroupIdentity(group) {
+  if (typeof group !== 'string' || !group || group.length > 200 || /[\x00-\x1f\x7f]/.test(group)) return null;
+  return 'group:' + group;
+}
+
+// Old ledgers keyed groups by their display ID. Pin that existing row on first
+// rename; new groups get a separate namespace, without rewriting the database.
+export function groupUsageIdentity(group, explicit) {
+  if (explicit === undefined) return legacyGroupIdentity(group);
+  if (typeof explicit === 'string' && (/^gid:[0-9a-f]{32}$/.test(explicit) ||
+      (explicit.startsWith('group:') && legacyGroupIdentity(explicit.slice(6)) === explicit))) return explicit;
+  throw new TypeError('Invalid groupUsageIdentity');
+}
+
 function localDay(time) {
   const date = new Date(time);
   if (!Number.isFinite(date.getTime())) throw new TypeError('Invalid token usage time');
@@ -186,7 +203,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
   }
 
   return {
-    async record({ requestId, keyId, usage, time } = {}) {
+    async record({ requestId, keyId, group, groupUsageIdentity: identity, usage, time } = {}) {
       keyIdentity(keyId);
       if (typeof requestId !== 'string' || !requestId || requestId.length > 1024) throw new TypeError('requestId must be a nonempty string of at most 1024 characters');
       if (!usage || typeof usage !== 'object' || Array.isArray(usage)) throw new TypeError('usage must be an object');
@@ -206,7 +223,8 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
               VALUES (${Array(counters.length + 2).fill('?').join(',')})
               ON CONFLICT(identity,period) DO UPDATE SET ${counters.map(column => `${column}=${column}+excluded.${column}`).join(',')}`);
             const params = [...values, 1, ...present.map(Number)];
-            for (const identity of ['', keyId]) {
+            const groupKey = groupUsageIdentity(group, identity);
+            for (const identity of groupKey ? ['', keyId, groupKey] : ['', keyId]) {
               for (const period of ['', day]) update.run(identity, period, ...params);
             }
           }
@@ -232,6 +250,33 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       const time = now();
       localDay(time);
       return enqueue(db => readSnapshot(db, keyId, time));
+    },
+    // One read transaction for the whole groups page; unknown groups report
+    // zeros instead of requiring a query each.
+    async groupsSnapshot({ groups = [] } = {}) {
+      if (!Array.isArray(groups)) throw new TypeError('groups must be an array');
+      const identities = new Map();
+      for (const entry of groups) {
+        const id = typeof entry === 'string' ? entry : entry?.id;
+        if (typeof id !== 'string' || !id) throw new TypeError('Expected non-empty group ID');
+        identities.set(id, groupUsageIdentity(id, entry?.groupUsageIdentity));
+      }
+      const time = now();
+      localDay(time);
+      return enqueue(db => {
+        const day = localDay(time);
+        const select = db.prepare('SELECT * FROM usage_totals WHERE identity=? AND period=?');
+        db.exec('BEGIN');
+        try {
+          const rows = [];
+          for (const [group, identity] of identities) {
+            rows.push([group, { total: totalsFromRow(select.get(identity, '')), today: totalsFromRow(select.get(identity, day)) }]);
+          }
+          const result = Object.fromEntries(rows);
+          db.exec('COMMIT');
+          return { day, date: day, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, groups: result };
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
+      });
     },
     async check(keyId, rawLimits = {}) {
       keyIdentity(keyId);

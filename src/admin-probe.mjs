@@ -2,8 +2,9 @@ import { PROTOCOLS, upstreamURL } from './router.mjs';
 import { assertProtocol } from './admin-keys.mjs';
 import { groupById, httpError, resolvedGroupById } from './admin-store.mjs';
 import { secretRedactor } from './secrets.mjs';
+import { catalogHeaders, catalogURL } from './admin-discovery.mjs';
 
-async function readLimited(response, limit) {
+async function readLimited(response, limit, { requireComplete = false } = {}) {
   const reader = response.body?.getReader();
   if (!reader) return '';
   const chunks = [];
@@ -14,14 +15,44 @@ async function readLimited(response, limit) {
       if (done) break;
       total += value.byteLength;
       if (total > limit) {
-        chunks.push(value.subarray(0, Math.max(0, limit - (total - value.byteLength))));
         await reader.cancel().catch(() => {});
+        if (requireComplete) throw new Error('Probe response exceeds size limit');
+        chunks.push(value.subarray(0, Math.max(0, limit - (total - value.byteLength))));
         break;
       }
       chunks.push(value);
     }
-  } catch {}
+  } catch (error) {
+    if (requireComplete) throw error;
+  } finally { reader.releaseLock(); }
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk))).toString('utf8');
+}
+
+// Build one native request for both the local and direct-upstream test panels.
+// Discovery never calls this function; generating an image is an explicit test.
+function probeRequest(protocol, model, body) {
+  const prompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim().slice(0, 4000) : 'ping';
+  const limit = Number.isSafeInteger(body.maxTokens) && body.maxTokens > 0 ? Math.min(body.maxTokens, 128) : 16;
+  switch (protocol) {
+    case 'chat': return ['/v1/chat/completions', { model, messages: [{ role: 'user', content: prompt }], max_tokens: limit, stream: false }];
+    case 'responses': return ['/v1/responses', { model, input: prompt, max_output_tokens: limit }];
+    case 'messages': return ['/v1/messages', { model, messages: [{ role: 'user', content: prompt }], max_tokens: limit }];
+    case 'embeddings': return ['/v1/embeddings', { model, input: prompt }];
+    case 'images': return ['/v1/images/generations', { model, prompt, n: 1 }];
+    case 'google': {
+      const name = model.startsWith('models/') ? model.slice(7) : model;
+      if (!name || /[/\\?#]/.test(name) || name === '.' || name === '..') throw httpError(400, 'Google 模型 ID 必须是单个路径片段');
+      return ['/v1beta/models/' + encodeURIComponent(name) + ':generateContent', { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: limit } }];
+    }
+    default: throw httpError(400, '未知协议');
+  }
+}
+
+function probeURL(base, path, protocol) {
+  if (protocol !== 'google') return upstreamURL(base, path);
+  const catalog = catalogURL(base, protocol);
+  catalog.pathname += path.slice('/v1beta/models'.length);
+  return catalog;
 }
 
 export function createGroupTest({ store }) {
@@ -32,10 +63,12 @@ export function createGroupTest({ store }) {
     const resolvedGroup = resolvedGroupById(snapshot.resolved, target.id) ?? target;
     const mode = body.mode === 'generate' ? 'generate' : 'models';
     const requestedProtocol = body.protocol ? assertProtocol(body.protocol) : null;
-    const model = body.model ? target.models?.find(item => item.id === body.model) : (target.models?.[0] ?? null);
+    const allowed = (m, p) => (!m?.supportedProtocols || m.supportedProtocols.includes(p)) && (m?.routes?.[p] ?? target.routes?.[p]);
+    const model = body.model ? target.models?.find(item => item.id === body.model)
+      : target.models?.find(m => requestedProtocol ? allowed(m, requestedProtocol) : PROTOCOLS.some(p => allowed(m, p)));
     if (body.model && !model) throw httpError(404, '分组中不存在该模型：' + body.model);
     const resolvedModel = model ? resolvedGroup.models?.find(item => item.id === model.id) : null;
-    const protocols = PROTOCOLS.filter(protocol => (model?.routes?.[protocol] ?? target.routes?.[protocol]));
+    const protocols = PROTOCOLS.filter(protocol => mode === 'models' && !body.model ? (model?.routes?.[protocol] ?? target.routes?.[protocol]) : allowed(model, protocol));
     const protocol = requestedProtocol ?? protocols[0] ?? null;
     if (!protocol) throw httpError(400, '该模型/分组没有可用协议路由');
     if (!protocols.includes(protocol)) throw httpError(400, '该模型没有 ' + protocol + ' 路由');
@@ -43,26 +76,15 @@ export function createGroupTest({ store }) {
     const resolvedRoute = resolvedModel?.routes?.[protocol] ?? resolvedGroup.routes?.[protocol] ?? route;
     const upstreamKey = resolvedRoute.upstreamApiKey ?? resolvedGroup.upstreamApiKey;
     if (!upstreamKey) throw httpError(400, '未配置上游 Key；此路由只能直传客户端 Key，管理台无法代为测试');
-    const authMode = resolvedRoute.auth ?? route.auth ?? (protocol === 'messages' ? 'x-api-key' : 'bearer');
-    const headers = { accept: 'application/json' };
-    if (authMode === 'x-api-key') headers['x-api-key'] = upstreamKey;
-    else headers.authorization = 'Bearer ' + upstreamKey;
-    if (protocol === 'messages') headers['anthropic-version'] = '2023-06-01';
+    const headers = catalogHeaders(protocol, resolvedRoute.auth ?? route.auth, upstreamKey);
     let endpoint;
     let requestInit = { method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(30000) };
     if (mode === 'models') {
-      endpoint = upstreamURL(route.baseURL, '/v1/models');
+      endpoint = probeURL(route.baseURL, protocol === 'google' ? '/v1beta/models' : '/v1/models', protocol);
     } else {
       if (!model) throw httpError(400, '生成测试需要一个模型');
-      endpoint = upstreamURL(route.baseURL, protocol === 'chat' ? '/v1/chat/completions' : protocol === 'responses' ? '/v1/responses' : '/v1/messages');
-      const modelName = model.upstreamModel ?? model.id;
-      const prompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim().slice(0, 4000) : 'ping';
-      const maxTokens = Number.isSafeInteger(body.maxTokens) && body.maxTokens > 0 ? Math.min(body.maxTokens, 128) : 16;
-      const payload = protocol === 'chat'
-        ? { model: modelName, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, stream: false }
-        : protocol === 'responses'
-          ? { model: modelName, input: prompt, max_output_tokens: maxTokens }
-          : { model: modelName, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] };
+      const [path, payload] = probeRequest(protocol, model.upstreamModel ?? model.id, body);
+      endpoint = probeURL(route.baseURL, path, protocol);
       headers['content-type'] = 'application/json';
       requestInit = { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'manual', signal: AbortSignal.timeout(30000) };
     }
@@ -88,6 +110,50 @@ export function createGroupTest({ store }) {
   };
 }
 
+// An administrator explicitly selects these paid calls. Never follow redirects,
+// try arbitrary URLs/credentials or persist guesses based on an HTTP status.
+export async function probeModelProtocols(group, body, { fetchImpl = fetch, signal } = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['model','upstreamModel','protocols'].includes(k))) throw httpError(400, '仅接受模型 ID 和待实测的协议');
+  const validName = x => typeof x === 'string' && x.length > 0 && x.length <= 200 && !/[\s\x00-\x1f\x7f]/.test(x);
+  if (!validName(body.model) || (body.upstreamModel !== undefined && !validName(body.upstreamModel))) throw httpError(400, '请填写有效模型 ID');
+  if (!Array.isArray(body.protocols) || !body.protocols.length || body.protocols.length > PROTOCOLS.length || body.protocols.some(p => !PROTOCOLS.includes(p))) throw httpError(400, '请明确选择要实测的协议');
+  const existing = group.models?.find(m => m.id === body.model);
+  const model = body.upstreamModel ?? existing?.upstreamModel ?? body.model;
+  const tests = [...new Set(body.protocols)].map(protocol => {
+    const route = existing?.routes?.[protocol] ?? group.routes?.[protocol];
+    if (!route) throw httpError(400, '未配置 ' + protocol + ' 路由');
+    const key = route.upstreamApiKey ?? group.upstreamApiKey;
+    if (!key) throw httpError(400, '未配置上游 Key，不会用客户端 Key 实测');
+    const headers = { ...catalogHeaders(protocol, route.auth, key), 'content-type': 'application/json' };
+    const [path, payload] = probeRequest(protocol, model, { prompt: protocol === 'images' ? 'A small plain blue circle.' : 'Hi', maxTokens: 16 });
+    return { protocol, endpoint: probeURL(route.baseURL, path, protocol), headers, payload };
+  });
+  const results = [];
+  const deadline = AbortSignal.timeout(60000);
+  const bounded = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  for (const { protocol, endpoint, headers, payload } of tests) {
+    const unknown = (status, message) => ({ protocol, status, state: 'unknown', message });
+    if (bounded.aborted) { results.push(unknown(0, '已取消或超时，未继续实测')); continue; }
+    let status = 0;
+    try {
+      const response = await fetchImpl(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'manual', signal: bounded });
+      status = response.status;
+      if (!response.ok) { await response.body?.cancel().catch(() => {}); results.push(unknown(response.status, '上游返回 HTTP ' + response.status + '，未确认支持')); continue; }
+      const value = JSON.parse(await readLimited(response, protocol === 'images' ? 8 * 1024 * 1024 : 512 * 1024, { requireComplete: true }));
+      const confirmed = value && !value.error && ({
+        chat: () => Array.isArray(value.choices) && value.choices.some(c => c?.message?.role === 'assistant'),
+        responses: () => value.object === 'response' && Array.isArray(value.output),
+        messages: () => value.type === 'message' && Array.isArray(value.content),
+        embeddings: () => Array.isArray(value.data?.[0]?.embedding) && value.data[0].embedding.length > 0,
+        images: () => Boolean(value.data?.[0]?.url || value.data?.[0]?.b64_json),
+        google: () => Array.isArray(value.candidates) && value.candidates.some(c => Array.isArray(c?.content?.parts)),
+      })[protocol]();
+      results.push(confirmed ? { protocol, status: response.status, state: 'supported', message: '已确认原生响应格式' } : unknown(response.status, '响应不符合协议格式'));
+    } catch { results.push(unknown(status, bounded.aborted ? '已取消或超时' : '请求失败或未能验证响应格式')); }
+  }
+  return { protocols: results.filter(r => r.state === 'supported').map(r => r.protocol), results };
+}
+
 export function createRouterTest({ routerPort }) {
   return async function routerTest(body) {
     const key = typeof body.key === 'string' ? body.key.trim() : '';
@@ -102,14 +168,8 @@ export function createRouterTest({ routerPort }) {
     let requestInit = { method: 'GET', headers, signal: AbortSignal.timeout(30000) };
     if (mode === 'generate') {
       if (typeof body.model !== 'string' || !body.model) throw httpError(400, '生成测试需要模型 ID');
-      const prompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim().slice(0, 4000) : 'ping';
-      const maxTokens = Number.isSafeInteger(body.maxTokens) && body.maxTokens > 0 ? Math.min(body.maxTokens, 128) : 16;
-      const payload = protocol === 'chat'
-        ? { model: body.model, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, stream: false }
-        : protocol === 'responses'
-          ? { model: body.model, input: prompt, max_output_tokens: maxTokens }
-          : { model: body.model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] };
-      path = protocol === 'chat' ? '/v1/chat/completions' : protocol === 'responses' ? '/v1/responses' : '/v1/messages';
+      const [requestPath, payload] = probeRequest(protocol, body.model, body);
+      path = requestPath;
       if (protocol === 'messages') headers['anthropic-version'] = '2023-06-01';
       headers['content-type'] = 'application/json';
       requestInit = { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) };

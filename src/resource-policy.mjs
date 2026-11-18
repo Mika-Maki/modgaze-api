@@ -46,6 +46,23 @@ function contentBlocks(content, protocol) {
 }
 export function validateResourceReferences(parsed, protocol) {
   rejectFields(parsed);
+  if (protocol === 'google') {
+    // These are upstream-owned resources. Inline bytes, text, function schemas
+    // and function arguments are not references and are deliberately opaque.
+    const denyKeys = (obj, keys) => {
+      if (object(obj)) for (const [key, value] of Object.entries(obj)) if (keys.includes(normalized(key)) && present(value)) denied();
+    };
+    denyKeys(parsed, ['cachedcontent', 'cache', 'apikey', 'key', 'baseurl', 'upstreamurl', 'apibase']);
+    for (const content of [...(Array.isArray(parsed.contents) ? parsed.contents : []), parsed.systemInstruction, parsed.system_instruction]) {
+      for (const part of Array.isArray(content?.parts) ? content.parts : []) {
+        denyKeys(part, ['filedata', 'fileuri']);
+        for (const response of [part?.functionResponse, part?.function_response]) {
+          for (const nested of Array.isArray(response?.parts) ? response.parts : []) denyKeys(nested, ['filedata', 'fileuri']);
+        }
+      }
+    }
+    for (const tool of Array.isArray(parsed.tools) ? parsed.tools : []) denyKeys(tool, ['filesearch', 'retrieval', 'googlemaps', 'enterprisesearch', 'computeruse', 'mcpservers']);
+  }
   if (present(parsed.container)) container(parsed.container);
   if (object(parsed.prompt) && present(parsed.prompt.id)) denied();
   if (protocol === 'responses') contentBlocks(parsed.input, protocol);

@@ -28,6 +28,17 @@ run/
 *.pcap
 *.pcapng
 
+# Local relay captures and scratch generators (keep outside commits)
+/perf.json
+/stream.txt
+/tool_resp.json
+/vis.json
+/red64.png
+/red64.b64
+/mkpng.cjs
+/mkpng.js
+/mkvis.cjs
+
 # Tooling / OS
 node_modules/
 coverage/

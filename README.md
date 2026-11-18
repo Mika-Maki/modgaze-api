@@ -56,7 +56,7 @@ npm run service:restart
 npm run service:stop
 ```
 
-前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话，但未安装开机自启服务。
+前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话。当前 Android 主机另通过 KernelSU `service.d` 启动项目和隧道，配置、日志与禁用方法见 [Android 开机自启](docs/android-autostart.md)。
 
 通过管理台保存配置会热重载路由（正在进行的请求不受影响）。手动改 `config/local.json` 后，可在管理台点「重载配置」或执行 `npm run service:restart`。监听地址/端口和管理台端口变更需要重启进程后生效。npm run import 在配置已存在时不会覆盖；从源文档重建（npm run import:preparation）默认拒绝覆盖，确认后用 `npm run import:preparation -- --force`，会替换手工配置，先自行备份或先点「立即备份」。
 
@@ -65,8 +65,8 @@ npm run service:stop
 管理台只绑定回环地址，不对外开放。打开 <http://127.0.0.1:8788> 后：
 
 - **控制中枢**：屏幕中央是由 SVG + CSS 绘制的巨眼；瞳孔跟随鼠标方向移动，点击任意位置会瞬间收缩。四张玻璃态模块卡环绕眼睛排列，鼠标经过时对应的血管连线亮起并出现流动脉冲；底部 Dock 显示本地端点与实时请求计数。
-- **上游分组**：新建、编辑、克隆、启用/禁用、删除分组；更新分组级上游 API Key；管理 chat / responses / messages 分组路由与模型级路由覆盖。
-- **模型**：添加/编辑/删除模型；设置上游模型名、上下文窗口、最大输出、输入模态、reasoningEfforts、defaults；支持逐行批量导入。上下文和输出上限可以留空，界面显示为「∞」，路由器不会主动截断请求。
+- **上游分组**：新建、编辑、克隆、启用/禁用、删除分组；更新分组级上游 API Key；管理 chat / responses / messages / embeddings / images / google 分组路由与模型级路由覆盖。
+- **模型**：添加/编辑/删除模型；设置上游模型名、上下文窗口、最大输出、输入模态、reasoningEfforts、defaults；支持逐行批量导入。上下文和输出上限可以留空，界面显示为「∞」，路由器不会主动截断请求。 手动添加模型时也可读取上游目录，选择模型并带入元数据；协议可手选或从上游探测。详见[模型协议和发现](docs/model-protocols.md)。
 - **本地密钥**：生成、查看、复制、重命名、轮换、删除虚拟 Key；管理兼容旧客户端的直通 Key；导出全部虚拟 Key（含明文，下载前有确认）。
 - **连通性测试**：从服务端直接请求上游（模型列表或最多 16 tokens 的真实生成），或用虚拟 Key 请求本机路由，验证鉴权与模型发现。测试结果中的上游 Key 会被脱敏。
 - **系统与维护**：修改监听地址、路由端口、管理台端口、请求体上限、超时和访问日志；热重载配置；重启 service 托管进程；查看运行时与文件路径。
@@ -106,11 +106,15 @@ npm run service:stop
 | POST /v1/responses/:id/cancel | 取消上游后台 Response |
 | POST /v1/messages | Anthropic Messages，JSON / SSE |
 | POST /v1/messages/count_tokens | Anthropic token 计数转发 |
+| POST /v1/embeddings | OpenAI 向量嵌入 |
+| POST /v1/images/generations | OpenAI 图片生成（JSON，不含 multipart 图片编辑） |
+| POST /v1beta/models/:model:generateContent | Google 原生 Gemini 内容生成，模型在路径中 |
+| POST /v1beta/models/:model:streamGenerateContent?alt=sse | Gemini 原生流式生成 |
 | GET /v1/models | 当前 key 的模型与容量元数据 |
 | GET /v1/models/:id | 当前 key 的单模型元数据，ID 含斜线时 URL 编码 |
 | GET /healthz | 本地存活检查，不调用上游 |
 
-支持 Authorization: Bearer KEY 或 x-api-key: KEY；两种鉴权同时出现且不一致则 401。Anthropic 请求默认补 anthropic-version: 2023-06-01，显式版本和 anthropic-beta 原样转发。OpenAI-Beta、OpenAI-Organization、OpenAI-Project、Idempotency-Key、SDK x-stainless-* 等白名单头可以转发，不转发 Cookie、代理凭证或客户端路由头。
+支持 `Authorization: Bearer KEY`、`x-api-key: KEY` 或 `x-goog-api-key: KEY`。请使用请求头，不要把密钥放在查询字符串中。Anthropic 请求默认补 anthropic-version: 2023-06-01，显式版本和 anthropic-beta 原样转发。OpenAI-Beta、OpenAI-Organization、OpenAI-Project、Idempotency-Key、SDK x-stainless-* 等白名单头可以转发，不转发 Cookie、代理凭证或客户端路由头。
 
 ## 客户端连接
 
@@ -180,9 +184,9 @@ npm run service:restart
 - 不裁剪 messages / input / system / instructions，也不创建隐藏系统提示词。完整会话、工具调用与结果、结构化输出、缓存控制、未知扩展字段按原生 JSON 透传。
 - Chat 的 reasoning_effort、Responses 的 reasoning、Anthropic 的 thinking / output_config 原样转发，显式 null / false / 0 保留。不强制全局 high，不把某个模型的 max 当所有模型通用能力。
 - 图片支持各自协议的原生表示：Chat image_url（远端 URL / data URL）、Responses input_image、Anthropic image.source（base64 / URL）。路由器不下载图片、不转码、不剥离图片块；是否支持该输入由上游模型决定。
-- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应 JSON 和 SSE 保持流式字节转发（已配置凭据去敏除外），包括工具增量、usage、reasoning/signature、事件名和结束帧，带背压、解压后体积限制及客户端断开取消。
+- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应 JSON 和 SSE 保持流式字节转发（已配置凭据去敏，以及 HTTP 4xx/5xx 错误中的当前 upstreamModel 还原为本地模型名除外），包括工具增量、usage、reasoning/signature、事件名和结束帧，带背压、解压后体积限制及客户端断开取消。HTTP 200 的 SSE 内部错误事件暂不做模型名还原。
 - /v1/models 给出 context_window、max_output_tokens、input_modalities、reasoning_efforts、metadata_source、supported_endpoints。上下文容量是配置/本地适配器声明，**不是远端实测**；不会把容量误填成生成 max_tokens，不做估算 token 截断。
-- reasoningEfforts 作为发现元数据保留原映射（含 null），不是自动转换指令。客户端仍应发送所用协议的合法参数；例如 off:null 不代表必然关闭上游思考。
+- 模型编辑器提供 **OpenAI Standard**（off、low、medium、high、xhigh、max）和 **OpenAI Light**（无 xhigh）。选择并保存预设后，Responses 的 `reasoning.effort: "off"` 和 Chat Completions 的 `reasoning_effort: "off"` 都会在各自原字段改为 `"none"`；未指定不注入，其他显式值原样转发。预设不代表上游保证支持 `none`、`max` 或其他等级。旧版文本 `/v1/completions` 不提供原生思考字段，预设不对它转写。未启用预设的自定义 `reasoningEfforts` 仍仅作为目录声明。
 - Responses 生命周期和 previous_response_id 通过调用 Key、分组、创建时模型路由及上游凭据指纹校验所有权；不同 Key 不互读，未知对象返回 404。所有权账本仅在内存保留（最多 10000 条，1 小时），重启前/过期/淘汰对象拒绝访问；未实现归属映射的 conversation / item_reference 引用拒绝，不再直接透传。文件 ID、向量库 ID、已有容器、保存的 Prompt ID 和 Chat 音频 ID 等未记账上游资源引用也在转发前拒绝（403 / resource_reference_error）；内联文件/图片/音频、普通文本、工具 schema 与参数不受影响。Code Interpreter 仅允许无资源引用的显式 auto 容器。详见 [资源授权与部署加固](docs/security-limits.md#资源引用默认拒绝)。
 
 ## 服务端配置
@@ -225,7 +229,7 @@ baseURL 使用 API 前缀而不是完整端点：/v1 不再重复追加；根域
 
 ## 边界与故障行为
 
-**这是三种原生协议的透明路由，不是三协议互译器。** 某模型只配置 Responses 时，不能经 Chat 或 Messages 自动调用它。只有来源已声明的协议会导入；缺失协议返回 400，不凭空假设网关支持。上游自行实现的扩展字段继续透传。
+**这是原生协议路由，不进行格式互译。** `supportedProtocols` 缺省时继承实际配置的路由；显式数组只允许其中同时有路由的协议，`[]` 不允许任何协议。只有模型声明并不会创建上游路由。
 
 未知 key=401，未授权模型=404，非法 JSON/路由参数=400，请求体接收超时=408，请求体超限=413，不支持压缩请求体=415，连接失败=502，未开始响应前的超时=504。流已经开始后发生异常会断开，不伪造成功结束帧。上游错误状态、错误正文、Retry-After、限流头原样返回；因此上游正文自己包含的域名等信息并不被路由器审查/清洗。
 

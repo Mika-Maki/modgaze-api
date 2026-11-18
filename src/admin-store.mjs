@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { hasReasoningPreset } from './reasoning-presets.mjs';
 import {
   atomicWriteConfig, atomicWriteConfigBytes, createBackup, listBackups, readBackup, removeBackup, readRawConfig, readConfigBytes, validateConfig,
 } from './config.mjs';
@@ -95,10 +96,14 @@ function sanitizeModel(model, group) {
     name: model.name ?? null,
     upstreamModel: model.upstreamModel ?? null,
     contextWindow: model.contextWindow ?? null,
+    maxInputTokens: model.maxInputTokens ?? null,
     maxOutputTokens: model.maxOutputTokens ?? null,
     input: model.input ?? null,
+    reasoningPreset: model.reasoningPreset ?? null,
+    // Preserve custom levels in the editor even while a preset is active.
     reasoningEfforts: model.reasoningEfforts ?? null,
     availableReasoningEfforts: model.availableReasoningEfforts ?? null,
+    supportedProtocols: model.supportedProtocols ?? null,
     defaults: model.defaults ?? null,
     metadataSource: model.metadataSource ?? null,
     providerCompat: model.providerCompat ?? null,
@@ -115,7 +120,7 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
     if (!route) continue;
     routes[protocol] = {
       baseURL: route.baseURL,
-      auth: route.auth ?? (protocol === 'messages' ? 'x-api-key' : 'bearer'),
+      auth: route.auth ?? (protocol === 'google' ? 'x-goog-api-key' : protocol === 'messages' ? 'x-api-key' : 'bearer'),
       key: describeSecret(route.upstreamApiKey),
     };
   }
@@ -268,8 +273,8 @@ export function normalizeRoute(route, existing, name = '路由') {
   }
   if (route.auth !== undefined) {
     if (route.auth === null) delete merged.auth;
-    else if (route.auth === 'bearer' || route.auth === 'x-api-key') merged.auth = route.auth;
-    else throw httpError(400, '鉴权方式只能是 bearer 或 x-api-key');
+    else if (['bearer', 'x-api-key', 'x-goog-api-key'].includes(route.auth)) merged.auth = route.auth;
+    else throw httpError(400, '鉴权方式只能是 bearer、x-api-key 或 x-goog-api-key');
   }
   const key = normalizeSecret(route.upstreamApiKey, '路由级上游 Key');
   if (key !== undefined) {
@@ -294,7 +299,7 @@ export function normalizeModel(body, existing = null) {
     else if (typeof body[field] !== 'string' || body[field].length > 500) throw httpError(400, field + ' 必须是不超过 500 字符的文本');
     else model[field] = body[field];
   }
-  for (const field of ['contextWindow', 'maxOutputTokens']) {
+  for (const field of ['contextWindow', 'maxInputTokens', 'maxOutputTokens']) {
     if (body[field] === undefined) continue;
     if (body[field] === null) delete model[field];
     else if (!Number.isSafeInteger(body[field]) || body[field] <= 0) throw httpError(400, field + ' 必须是正整数，或留空表示不限制');
@@ -304,6 +309,16 @@ export function normalizeModel(body, existing = null) {
     if (body.input === null) delete model.input;
     else if (!Array.isArray(body.input) || body.input.some(item => typeof item !== 'string' || !item)) throw httpError(400, 'input 必须是字符串数组');
     else model.input = [...new Set(body.input)];
+  }
+  if (body.supportedProtocols !== undefined) {
+    if (body.supportedProtocols === null) delete model.supportedProtocols;
+    else if (!Array.isArray(body.supportedProtocols) || body.supportedProtocols.some(protocol => !PROTOCOLS.includes(protocol))) throw httpError(400, 'supportedProtocols 只能包含：' + PROTOCOLS.join('、'));
+    else model.supportedProtocols = [...new Set(body.supportedProtocols)];
+  }
+  if (body.reasoningPreset !== undefined) {
+    if (body.reasoningPreset === null) delete model.reasoningPreset;
+    else if (hasReasoningPreset(body.reasoningPreset)) model.reasoningPreset = body.reasoningPreset;
+    else throw httpError(400, '未知思考预设，可选 openai-standard 或 openai-light');
   }
   for (const field of ['reasoningEfforts', 'availableReasoningEfforts', 'providerCompat', 'provenance', 'sourceMetadata']) {
     if (body[field] === undefined) continue;

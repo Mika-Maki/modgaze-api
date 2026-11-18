@@ -1,6 +1,6 @@
 import {
   $, $$, icon, esc, app, api, closeModal, toast, dismissToast, findGroup, findKey,
-  confirmModal, openModal, routerV1, copyToClipboard, downloadText, toggleTheme, copyEndpoint,
+  confirmModal, openModal, routerV1, copyToClipboard, downloadText, toggleTheme, copyEndpoint, PROTOCOL_LABEL,
 } from './core.js';
 import { loadState, loadTokenBackups, createTokenBackup } from './data.js';
 import { bootAuth, showAuth } from './auth.js';
@@ -159,7 +159,7 @@ async function deleteRoute(id, protocol, modelId) {
   toast('路由已删除');
 }
 function PROTOCOL_LABEL_TEXT(protocol) {
-  return protocol === 'chat' ? 'Chat' : protocol === 'responses' ? 'Responses' : 'Messages';
+  return PROTOCOL_LABEL[protocol] || protocol;
 }
 async function deleteModel(groupId, modelId) {
   const ok = await confirmModal({

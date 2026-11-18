@@ -1,18 +1,20 @@
 import http from 'node:http';
+import { applyReasoningPreset, hasReasoningPreset, reasoningMetadata } from './reasoning-presets.mjs';
 import https from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline, Transform } from 'node:stream';
 import { normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } from './rate-limit.mjs';
 import { createResponseScope, createResponseObserver } from './response-scope.mjs';
 import { createGunzip, createBrotliDecompress, createUnzip } from 'node:zlib';
-import { secretRedactor } from './secrets.mjs';
+import { secretRedactor, createReplacementStream } from './secrets.mjs';
+import { structuredErrorAlias } from './error-alias.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
-import { normalizeTokenLimits } from './token-usage.mjs';
+import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
 import { validateResourceReferences, rejectResourceQuery } from './resource-policy.mjs';
 import { normalizeAuditConfig, resolveAuditIp, createAuditObserver, extractSystemPrompt, createRequestAudit } from './request-audit.mjs';
 
-export const PROTOCOLS = ['chat', 'responses', 'messages'];
-const FORBIDDEN = ['base_url', 'baseURL', 'baseUrl', 'upstream_url', 'upstreamURL', 'api_base', 'api_key', 'apiKey'];
+export const PROTOCOLS = ['chat', 'responses', 'messages', 'embeddings', 'images', 'google'];
+const FORBIDDEN = ['base_url', 'baseURL', 'baseUrl', 'upstream_url', 'upstreamURL', 'api_base', 'api_key', 'apiKey', 'x-goog-api-key', 'x_goog_api_key'];
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length']);
 const digest = key => createHash('sha256').update(key).digest('hex');
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -28,7 +30,7 @@ function validateRoute(route, label) {
   let url;
   try { url = new URL(route.baseURL); } catch { throw new Error('Invalid baseURL: ' + label); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Unsafe baseURL: ' + label);
-  if (route.auth !== undefined && !['bearer', 'x-api-key'].includes(route.auth)) throw new Error('Invalid route auth: ' + label);
+  if (route.auth !== undefined && !['bearer', 'x-api-key', 'x-goog-api-key'].includes(route.auth)) throw new Error('Invalid route auth: ' + label);
   for (const name of ['project', 'organization']) {
     if (route[name] !== undefined && (typeof route[name] !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(route[name]))) throw new Error('Invalid route ' + name + ': ' + label);
   }
@@ -50,10 +52,14 @@ export function compileConfig(input) {
   const keys = new Map();
   const secrets = new Set();
   const ids = new Set();
+  const ledgerIds = new Set();
   for (const group of config.groups) {
     if (!object(group) || typeof group.id !== 'string' || !group.id || ids.has(group.id)) throw new Error('Invalid or duplicate group id');
     if (group.enabled !== undefined && typeof group.enabled !== 'boolean') throw new Error('Invalid group enabled flag');
     ids.add(group.id);
+    const ledgerId = groupUsageIdentity(group.id, group.groupUsageIdentity);
+    if (ledgerId && ledgerIds.has(ledgerId)) throw new Error('Duplicate groupUsageIdentity');
+    if (ledgerId) ledgerIds.add(ledgerId);
     group.rateLimits = normalizeGroupRateLimits(group.rateLimits);
     group.apiKeys ??= [];
     group.virtualApiKeys ??= [];
@@ -93,6 +99,9 @@ export function compileConfig(input) {
     group.modelIndex = new Map();
     for (const model of group.models) {
       if (!object(model) || typeof model.id !== 'string' || !model.id || group.modelIndex.has(model.id)) throw new Error('Invalid or duplicate model id');
+      if (model.supportedProtocols != null && (!Array.isArray(model.supportedProtocols) || model.supportedProtocols.some(p => !PROTOCOLS.includes(p)))) throw new Error('Invalid supportedProtocols');
+      if (model.reasoningPreset != null && !hasReasoningPreset(model.reasoningPreset)) throw new Error('Unknown reasoningPreset');
+      if (model.maxInputTokens != null) positive(model.maxInputTokens, undefined, 'maxInputTokens');
       if (model.maxOutputTokens != null) positive(model.maxOutputTokens, undefined, 'maxOutputTokens');
       if (model.upstreamModel !== undefined && (typeof model.upstreamModel !== 'string' || !model.upstreamModel)) throw new Error('Invalid upstreamModel');
       if (model.defaults !== undefined && !object(model.defaults)) throw new Error('Invalid model defaults');
@@ -122,7 +131,7 @@ export function upstreamURL(baseURL, endpoint, search = '') {
   const url = new URL(baseURL);
   const prefix = url.pathname.replace(/\/+$/, '');
   const versioned = /\/v\d+(?:beta\d*)?$/.test(prefix);
-  url.pathname = prefix + (versioned ? endpoint.slice(3) : endpoint);
+  url.pathname = prefix + (versioned ? endpoint.replace(/^\/v\d+(?:beta\d*)?(?=\/)/, '') : endpoint);
   url.search = search;
   return url;
 }
@@ -136,8 +145,9 @@ function authenticate(req, keys) {
     if (!match) throw fail(401, 'Invalid API key', 'authentication_error');
     bearer = match[1];
   }
-  if (bearer && apiKey && bearer !== apiKey) throw fail(401, 'Conflicting API key headers', 'authentication_error');
-  const key = bearer ?? apiKey;
+  const supplied = [bearer, apiKey, req.headers['x-goog-api-key']].filter(value => value !== undefined);
+  if (new Set(supplied).size > 1) throw fail(401, 'Conflicting API key headers', 'authentication_error');
+  const key = supplied[0];
   const hash = typeof key === 'string' ? digest(key) : null;
   const group = hash && keys.get(hash);
   if (!group) throw fail(401, 'Invalid API key', 'authentication_error');
@@ -146,18 +156,25 @@ function authenticate(req, keys) {
   return { group, key, keyHash: hash, usageId: group.virtualKeyUsageIds.get(hash) ?? hash, tokenLimits: group.virtualKeyTokenLimits.get(hash) };
 }
 
+function effectiveRoute(model, group, protocol) {
+  if (!model || (model.supportedProtocols != null && !model.supportedProtocols.includes(protocol))) return null;
+  return model.routes?.[protocol] ?? group.routes?.[protocol];
+}
+
 function modelMetadata(model, group) {
+  const reasoning = reasoningMetadata(model);
   return {
     id: model.id, object: 'model', created: 0, owned_by: 'modgaze',
     type: 'model', display_name: model.name ?? model.id,
     context_window: model.contextWindow ?? null,
+    max_input_tokens: model.maxInputTokens ?? null,
     max_output_tokens: model.maxOutputTokens ?? null,
     input_modalities: model.input ?? null,
-    reasoning_efforts: model.reasoningEfforts ?? null,
-    available_reasoning_efforts: model.availableReasoningEfforts ?? (model.reasoningEfforts ? Object.keys(model.reasoningEfforts) : null),
+    reasoning_efforts: reasoning.reasoningEfforts,
+    available_reasoning_efforts: reasoning.availableReasoningEfforts ?? (model.reasoningEfforts ? Object.keys(model.reasoningEfforts) : null),
     metadata_provenance: model.provenance ?? null,
     metadata_source: model.metadataSource ?? 'configured; not remotely verified',
-    supported_endpoints: PROTOCOLS.filter(p => model.routes?.[p] || group.routes?.[p]),
+    supported_endpoints: PROTOCOLS.filter(p => effectiveRoute(model, group, p)),
   };
 }
 
@@ -167,14 +184,18 @@ function json(res, status, body) {
   res.end(bytes);
 }
 
-function sendError(res, error, anthropic) {
+function sendError(res, error, format) {
   if (res.destroyed) return;
   if (res.headersSent) { res.destroy(); return; }
   const status = error.status ?? 500;
   if (status === 429 && Number.isSafeInteger(error.retryAfter) && error.retryAfter > 0) res.setHeader('retry-after', String(error.retryAfter));
   const type = error.type ?? (status === 504 ? 'timeout_error' : 'api_error');
   const message = error.status ? error.message : 'Internal router error';
-  json(res, status, anthropic ? { type: 'error', error: { type, message } } : { error: { message, type, param: null, code: String(status) } });
+  if (format === 'google') {
+    const name = { 400:'INVALID_ARGUMENT', 401:'UNAUTHENTICATED', 403:'PERMISSION_DENIED', 404:'NOT_FOUND', 408:'DEADLINE_EXCEEDED', 413:'RESOURCE_EXHAUSTED', 415:'INVALID_ARGUMENT', 429:'RESOURCE_EXHAUSTED', 502:'UNAVAILABLE', 503:'UNAVAILABLE', 504:'DEADLINE_EXCEEDED' }[status] ?? 'INTERNAL';
+    json(res, status, { error: { code: status, message, status: name } }); return;
+  }
+  json(res, status, format === 'anthropic' ? { type: 'error', error: { type, message } } : { error: { message, type, param: null, code: String(status) } });
 }
 
 async function readBody(req, limit, timeoutMs) {
@@ -206,8 +227,18 @@ function withDefaults(value, defaults) {
   return result;
 }
 
+const safeGoogleId = value => typeof value === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9_.@-]*$/.test(value);
+
 function endpointFor(method, path) {
   if (method === 'POST') {
+    if (path === '/v1/embeddings') return { protocol: 'embeddings', needsModel: true };
+    if (path === '/v1/images/generations') return { protocol: 'images', needsModel: true };
+    const native = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/.exec(path);
+    if (native) {
+      let id; try { id = decodeURIComponent(native[1]); } catch { throw fail(400, 'Invalid model ID encoding'); }
+      if (!safeGoogleId(id)) throw fail(400, 'Invalid Google model ID');
+      return { protocol: 'google', needsModel: true, model: id, action: native[2] };
+    }
     if (['/v1/chat/completions', '/v1/completions'].includes(path)) return { protocol: 'chat', needsModel: true };
     if (['/v1/responses', '/v1/responses/compact'].includes(path)) return { protocol: 'responses', needsModel: true };
     if (['/v1/messages', '/v1/messages/count_tokens'].includes(path)) return { protocol: 'messages', needsModel: true };
@@ -221,6 +252,19 @@ function routeFingerprint(route, group, key) {
 }
 
 function capOutputTokens(parsed, model, protocol, path) {
+  if (protocol === 'embeddings' || protocol === 'images') return parsed;
+  if (protocol === 'google') {
+    const cfg = parsed.generationConfig ?? parsed.generation_config ?? {};
+    if (!object(cfg) || (Object.hasOwn(parsed, 'generationConfig') && Object.hasOwn(parsed, 'generation_config'))) throw fail(400, 'Invalid generationConfig');
+    if (Object.hasOwn(cfg, 'maxOutputTokens') && Object.hasOwn(cfg, 'max_output_tokens')) throw fail(400, 'Ambiguous maxOutputTokens');
+    const max = cfg.maxOutputTokens ?? cfg.max_output_tokens;
+    if (max != null && (!Number.isSafeInteger(max) || max < 1 || (model.maxOutputTokens != null && max > model.maxOutputTokens))) throw fail(400, 'Invalid maxOutputTokens');
+    if (max == null && model.maxOutputTokens != null) {
+      const { max_output_tokens, ...rest } = cfg;
+      return { ...parsed, [Object.hasOwn(parsed, 'generation_config') ? 'generation_config' : 'generationConfig']: { ...rest, maxOutputTokens: model.maxOutputTokens } };
+    }
+    return parsed;
+  }
   const fields = protocol === 'responses' ? ['max_output_tokens'] : protocol === 'messages' ? ['max_tokens'] : ['max_tokens', 'max_completion_tokens'];
   for (const field of fields) {
     if (model.maxOutputTokens == null && parsed[field] === null) continue;
@@ -247,7 +291,7 @@ function validateReferences(parsed, protocol, allowPrevious, checkPrevious) {
   }
 }
 
-function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, observeId, deleted, markError, observeUsage }) {
+function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, observeId, deleted, markError, observeUsage }) {
   return new Promise(resolve => {
     const headers = { 'accept-encoding': 'identity' };
     const connectionHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
@@ -258,7 +302,8 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
     if (headers['idempotency-key'] !== undefined) headers['idempotency-key'] = digest(JSON.stringify([owner, headers['idempotency-key']]));
     for (const name of ['project', 'organization']) if (route[name] !== undefined) headers['openai-' + name] = route[name];
     const upstreamKey = route.upstreamApiKey ?? group.upstreamApiKey ?? key;
-    if ((route.auth ?? (protocol === 'messages' ? 'x-api-key' : 'bearer')) === 'x-api-key') headers['x-api-key'] = upstreamKey;
+    const auth = route.auth ?? (protocol === 'messages' ? 'x-api-key' : protocol === 'google' ? 'x-goog-api-key' : 'bearer');
+    if (auth !== 'bearer') headers[auth] = upstreamKey;
     else headers.authorization = 'Bearer ' + upstreamKey;
     if (protocol === 'messages') headers['anthropic-version'] ??= '2023-06-01';
     if (body !== undefined) { headers['content-type'] ??= 'application/json'; headers['content-length'] = body.length; }
@@ -309,12 +354,21 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       } });
       const observers = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(String(upstream.headers['content-type'] ?? ''), observeId)] : [];
       if (observeUsage) observers.push(createAuditObserver(String(upstream.headers['content-type'] ?? ''), observeUsage, { tokenUsage: true, protocol }));
+      const alias = [redact.stream()];
+      if (upstream.statusCode >= 400 && model?.upstreamModel && model.upstreamModel !== model.id) {
+        const contentType = String(upstream.headers['content-type'] ?? '');
+        const json = /^(?:application\/(?:[a-z0-9.+-]+\+)?json|text\/event-stream)(?:[ \t]*;|$)/i.test(contentType.trim());
+        // Mask original credentials before alias substitution can alter them.
+        // The final redactor also masks credentials introduced by an alias.
+        if (json) alias[0] = structuredErrorAlias({ model, protocol, redact, sse: /^text\/event-stream/i.test(contentType.trim()), status: upstream.statusCode });
+        else alias.push(createReplacementStream(model.upstreamModel, model.id, { wholeToken: true }), redact.stream());
+      }
       responseHeaders['cache-control'] = 'no-store';
       responseHeaders['x-accel-buffering'] = 'no';
       res.writeHead(upstream.statusCode, responseHeaders);
       res.flushHeaders();
       // Transform/pipeline preserve SSE streaming and propagate client backpressure.
-      pipeline(upstream, ...decoders, guard, ...observers, redact.stream(), res, error => {
+      pipeline(upstream, ...decoders, guard, ...observers, ...alias, res, error => {
         if (error && !finished && !res.writableFinished && !req.aborted) markError(fail(502, 'Upstream response interrupted', 'api_error'));
         if (!error && upstream.statusCode >= 200 && upstream.statusCode < 300) deleted?.();
         finish();
@@ -355,6 +409,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     const started = Date.now();
     let protocol;
     let groupId = null;
+    let ledgerIdentity;
     let authKind = null;
     let modelId = null;
     let usageKeyId = null;
@@ -380,7 +435,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         const usage = Object.fromEntries(['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens']
           .filter(field => Object.hasOwn(observedUsage, field)).map(field => [field, observedUsage[field]]));
         if (Object.keys(usage).length) {
-          try { Promise.resolve(tokenUsageStore.record({ requestId, keyId: usageKeyId, group: groupId, usage, time: Date.now() })).catch(usageFailed); }
+          try { Promise.resolve(tokenUsageStore.record({ requestId, keyId: usageKeyId, group: groupId, groupUsageIdentity: ledgerIdentity, usage, time: Date.now() })).catch(usageFailed); }
           catch { usageFailed(); }
         }
       }
@@ -399,10 +454,14 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     try {
       const deadline = Date.now() + config.requestTimeoutMs;
       const url = new URL(req.url, 'http://localhost');
-      anthropic = url.pathname.startsWith('/v1/messages');
+      anthropic = req.url.startsWith('/v1beta/') ? 'google' : url.pathname.startsWith('/v1/messages') ? 'anthropic' : null;
+      // Never route a normalized dot-segment, escaped separator or authority-form target.
+      const rawPath = req.url.split('?')[0];
+      if (!rawPath.startsWith('/') || rawPath.startsWith('//') || rawPath !== url.pathname || /%2f|%5c/i.test(rawPath) && rawPath.startsWith('/v1beta/')) throw fail(400, 'Invalid request path');
       if (req.method === 'GET' && url.pathname === '/healthz') { json(res, 200, { status: 'ok' }); return; }
       const { group, key, keyHash, usageId, tokenLimits } = authenticate(req, keys);
       groupId = group.id;
+      ledgerIdentity = group.groupUsageIdentity;
       authKind = group.virtualApiKeys.includes(key) ? 'virtual' : 'apiKey';
       usageKeyId = usageId;
       if (config.audit.enabled && config.audit.fields.key) auditFields.key = keyHash.slice(0, 16);
@@ -418,6 +477,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       for (const name of url.searchParams.keys()) {
         rejectResourceQuery(name);
         const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (['key','apikey','xgoogapikey','accesstoken','authorization','baseurl','upstreamurl','apibase'].includes(normalized)) throw fail(400, 'Credential and routing query parameters are not accepted');
         if (/previousresponse|conversation|responseid/.test(normalized)) throw fail(400, 'Object references are not accepted in query parameters');
       }
       if (req.method !== 'POST' && (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'])) throw fail(400, 'This endpoint does not accept a request body');
@@ -445,13 +505,16 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
           if (!object(parsed)) throw fail(400, 'Request body must be an object');
           if (FORBIDDEN.some(k => Object.hasOwn(parsed, k))) throw fail(400, 'Upstream routing parameters are not accepted');
           if (endpoint.needsModel) {
-            if (typeof parsed.model !== 'string' || !parsed.model) throw fail(400, 'model must be a non-empty string');
-            model = group.modelIndex.get(parsed.model);
+            if (protocol === 'google' && Object.hasOwn(parsed, 'model')) throw fail(400, 'Google model is specified in the URL');
+            const requestedModel = endpoint.model ?? parsed.model;
+            if (typeof requestedModel !== 'string' || !requestedModel) throw fail(400, 'model must be a non-empty string');
+            model = group.modelIndex.get(requestedModel);
             if (!model) throw fail(404, 'Model not available for this API key', 'not_found_error');
             modelId = model.id;
             if (model.defaults?.[protocol]) parsed = withDefaults(parsed, model.defaults[protocol]);
+            parsed = applyReasoningPreset(parsed, model, url.pathname);
             parsed = capOutputTokens(parsed, model, protocol, url.pathname);
-            if (model.upstreamModel) parsed = { ...parsed, model: model.upstreamModel };
+            if (model.upstreamModel && protocol !== 'google') parsed = { ...parsed, model: model.upstreamModel };
           }
         }
       }
@@ -462,16 +525,16 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         const binding = responseScope.require(owner, resourceId);
         model = group.modelIndex.get(binding.modelId);
         modelId = model?.id ?? null;
-        route = model?.routes?.[protocol] ?? (model && group.routes?.[protocol]);
+        route = effectiveRoute(model, group, protocol);
         if (!route || routeFingerprint(route, group, key) !== binding.fingerprint) throw fail(404, 'Response not available for this API key and route', 'not_found_error');
-      } else route = model.routes?.[protocol] ?? group.routes?.[protocol];
+      } else route = effectiveRoute(model, group, protocol);
       if (!route) throw fail(400, 'Protocol is not configured for this model and API key');
       const fingerprint = routeFingerprint(route, group, key);
       if (parsed) {
         validateReferences(parsed, protocol, endpoint.needsModel, previousId => {
           const binding = responseScope.require(owner, previousId);
           const previousModel = group.modelIndex.get(binding.modelId);
-          const previousRoute = previousModel?.routes?.[protocol] ?? (previousModel && group.routes?.[protocol]);
+          const previousRoute = effectiveRoute(previousModel, group, protocol);
           if (!previousRoute || routeFingerprint(previousRoute, group, key) !== binding.fingerprint || binding.fingerprint !== fingerprint) throw fail(404, 'Response not available for this API key and route', 'not_found_error');
         });
         if (!endpoint.needsModel && Object.keys(parsed).length) throw fail(400, 'Response cancel does not accept request parameters');
@@ -489,8 +552,16 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         await tokenUsageStore.check(usageId, tokenLimits);
         if (res.destroyed || req.aborted) return;
       }
-      await proxy(req, res, upstreamURL(route.baseURL, url.pathname, url.search), body, route, group, key, protocol, config, anthropic, deadline, redact, {
-        owner, markError,
+      let path = url.pathname, search = url.search;
+      if (protocol === 'google') {
+        const name = (model.upstreamModel ?? model.id).replace(/^models\//, '');
+        if (!safeGoogleId(name)) throw fail(400, 'Invalid configured Google upstream model');
+        path = '/v1beta/models/' + encodeURIComponent(name) + ':' + endpoint.action;
+        if ([...url.searchParams].some(([k,v]) => k !== 'alt' || v !== 'sse' || endpoint.action !== 'streamGenerateContent')) throw fail(400, 'Unsupported Google query parameter');
+        search = endpoint.action === 'streamGenerateContent' ? '?alt=sse' : '';
+      }
+      await proxy(req, res, upstreamURL(route.baseURL, path, search), body, route, group, key, protocol, config, anthropic, deadline, redact, {
+        owner, model, markError,
         observeUsage: tokenUsageStore || (config.audit.enabled && ['inputTokens', 'outputTokens', 'reasoningTokens'].some(field => config.audit.fields[field])) ? usage => {
           observedUsage = usage;
           for (const field of ['inputTokens', 'outputTokens', 'reasoningTokens']) {

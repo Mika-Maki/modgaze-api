@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, chmod, chown, stat, lstat, symlink, link, rename, rm, copyFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -27,7 +29,8 @@ async function fixture(t, entry) {
     for (const path of pidFiles) {
       try {
         const text = await readFile(path, 'utf8');
-        const pid = path.endsWith('service.json') ? JSON.parse(text).pid : Number(text.trim());
+        const record = JSON.parse(text);
+        const pid = record.pid ?? record;
         if (Number.isSafeInteger(pid) && pid > 1) groups.add(pid);
       } catch {}
     }
@@ -36,24 +39,29 @@ async function fixture(t, entry) {
     await rm(base, { recursive: true, force: true });
   });
   for (const dir of ['scripts', 'cf', 'config', 'src', 'fake-bin']) await mkdir(join(root, dir));
-  for (const file of ['scripts/service.mjs', 'scripts/private-files.mjs', 'scripts/secure-launch.mjs', 'tunnelup.sh', 'cf/quick.sh', 'cf/tunnel.sh']) {
+  for (const file of ['scripts/service.mjs', 'scripts/private-files.mjs', 'scripts/secure-launch.mjs', 'scripts/boot-state.mjs', 'tunnelup.sh', 'cf/quick.sh', 'cf/tunnel.sh']) {
     await copyFile(new URL(file, source), join(root, file));
   }
+  // Never invoke host networking from deployment fixtures.
+  await writeFile(join(root,'scripts/tunnel-network.mjs'), '');
+  const probe = createServer(); probe.listen(0,'127.0.0.1'); await once(probe,'listening');
+  const address = '127.0.0.1:' + probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
   const marker = join(root, 'health-ready');
   const capture = join(root, 'cloud-argv.json');
   await writeFile(join(root, 'config/local.json'), '{}', { mode: 0o600 });
   await writeFile(join(root, 'src/server.mjs'), "import fs from 'node:fs';\nconsole.log('SYNTHETIC_SYSTEM_PROMPT');\nfs.writeFileSync(process.env.FAKE_HEALTH, 'ready');\nsetInterval(() => {}, 1000);\n");
   const binary = join(root, 'fake-bin', "cloud ' quote;touch INJECTED;#");
-  await writeFile(binary, '#!' + process.execPath + '\n' + "const fs = require('node:fs');\nfs.writeFileSync(process.env.FAKE_CAPTURE, JSON.stringify({ argv: process.argv.slice(2), mode: fs.fstatSync(1).mode & 511, regular: fs.fstatSync(1).isFile() }));\nconsole.log('Registered tunnel connection https://synthetic.trycloudflare.com');\nsetInterval(() => {}, 1000);\n", { mode: 0o755 });
+  await writeFile(binary, '#!' + process.execPath + '\n' + "const fs = require('node:fs');\nfs.writeFileSync(process.env.FAKE_CAPTURE, JSON.stringify({ argv: process.argv.slice(2), mode: fs.fstatSync(1).mode & 511, regular: fs.fstatSync(1).isFile() }));\nif(process.argv.includes('--metrics'))require('node:net').createServer().listen(Number(process.argv[process.argv.indexOf('--metrics')+1].split(':')[1]),'127.0.0.1');\nconsole.log('Registered tunnel connection https://synthetic.trycloudflare.com');\nsetInterval(() => {}, 1000);\n", { mode: 0o755 });
   await copyFile(binary, join(root, 'fake-bin/cloudflared'));
-  await writeFile(join(root, 'fake-bin/curl'), '#!/bin/sh\n[ -f "$FAKE_HEALTH" ]\n', { mode: 0o755 });
+  await writeFile(join(root, 'fake-bin/curl'), '#!/bin/sh\ncase "$*" in */ready*) echo \'{"status":200,"readyConnections":1}\' ;; *) [ -f "$FAKE_HEALTH" ] ;; esac\n', { mode: 0o755 });
   const token = join(root, "token ' quote;touch INJECTED;# $(touch SUBSTITUTION)");
   await writeFile(token, 'SYNTHETIC_TOKEN', { mode: 0o600 });
   const shared = join(root, 'shared');
   await mkdir(shared, { mode: 0o755 });
   const env = {
     PATH: join(root, 'fake-bin') + ':' + dirname(process.execPath) + ':/usr/bin:/bin',
-    HOME: root, FAKE_HEALTH: marker, FAKE_CAPTURE: capture,
+    HOME: root, TUNNEL_METRICS_ADDRESS: address, FAKE_HEALTH: marker, FAKE_CAPTURE: capture,
     BIN: binary, TARGET: 'http://127.0.0.1:8787/a b;touch INJECTED;# $(touch SUBSTITUTION)',
     TOKEN_FILE: token, TUNNEL_TOKEN_FILE: token, TUNNEL_HOST: 'synthetic.example',
     LOG: join(shared, "log ' quote;touch INJECTED;#"), PIDFILE: join(shared, "pid ' quote"),
@@ -93,7 +101,7 @@ for (const entry of entries) {
       const captured = JSON.parse(await readFile(f.capture, 'utf8'));
       assert.equal(captured.mode, 0o600);
       assert.equal(captured.regular, true);
-      assert.deepEqual(captured.argv, entry === 'quick' ? ['tunnel', '--url', f.env.TARGET, '--no-autoupdate'] : ['tunnel', 'run', '--token-file', f.token]);
+      assert.deepEqual(captured.argv, entry === 'quick' ? ['tunnel', '--url', f.env.TARGET, '--no-autoupdate'] : entry === 'tunnelup' ? ['tunnel', '--protocol', 'auto', '--edge-ip-version', '4', '--metrics', f.env.TUNNEL_METRICS_ADDRESS, 'run', '--token-file', f.token] : ['tunnel', 'run', '--token-file', f.token]);
       assert.equal(await exists(join(f.root, 'INJECTED')), false);
       assert.equal(await exists(join(f.root, 'SUBSTITUTION')), false);
     }

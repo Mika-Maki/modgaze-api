@@ -1,4 +1,6 @@
-import { groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { mountGroupDiscovery, renderModelCatalog, mountModelCatalog } from './model-discovery.js';
+import { renderReasoningEditor, mountReasoningEditor } from './reasoning.js';
 /* ---------------- command palette ---------------- */
 function openCommandPalette() {
   const commands = [
@@ -69,7 +71,8 @@ function keyTokenLimitFields(limits = {}) {
 }
 function openCreateGroupModal() {
   const id = nextGroupId();
-  const protocols = PROTOCOLS.map(function (protocol) { return '<label class="checkbox-row"><input type="checkbox" name="protocols" value="' + protocol + '" ' + (protocol === 'chat' ? 'checked' : '') + '> ' + PROTOCOL_LABEL[protocol] + ' <span class="faint">' + (protocol === 'chat' ? '/v1/chat/completions' : protocol === 'responses' ? '/v1/responses' : '/v1/messages') + '</span></label>'; }).join('');
+  let disposeDiscovery;
+  const protocols = PROTOCOLS.map(function (protocol) { return '<label class="checkbox-row"><input type="checkbox" name="protocols" value="' + protocol + '" ' + (protocol === 'chat' ? 'checked' : '') + '> ' + PROTOCOL_LABEL[protocol] + ' <span class="faint">' + PROTOCOL_PATH[protocol] + '</span></label>'; }).join('');
   openModal({
     title: '新建上游分组', subtitle: '一个分组 = 一套上游凭证 + 路由 + 模型目录。保存后立即生效。', size: 'wide', icon: 'plus',
     body: '<form class="form-grid two" data-form="create-group" id="create-group-form">' +
@@ -78,9 +81,11 @@ function openCreateGroupModal() {
       '<div class="field span-2"><label>上游 Base URL <span class="req">*</span></label><input class="input" name="baseURL" placeholder="https://api.example.com/v1" required><span class="field-hint">API 前缀，不要填写 /chat/completions 或 /messages 完整路径。</span></div>' +
       '<div class="field span-2"><label>协议</label><div class="chip-row" style="gap:12px">' + protocols + '</div><span class="field-hint">选中的协议会共用同一个 Base URL；保存后可分别修改成不同上游。</span></div>' +
       '<div class="field span-2"><label>上游 API Key <span class="req">*</span></label><input class="input" name="upstreamApiKey" type="password" autocomplete="off" placeholder="sk-..." required><span class="field-hint">只保存在 0600 配置文件中；界面之后只显示尾号。</span></div>' +
-      '<div class="field span-2"><label>模型 ID 列表 <span class="req">*</span></label><textarea class="textarea" name="models" required placeholder="model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">每行一个；也可用逗号分隔。保存后可补充上下文、输入模态等元数据。</span></div>' +
-      '<div class="field"><label>上下文窗口（可选）</label><input class="input" name="contextWindow" type="number" min="1" placeholder="留空 = 不限制 / 未声明"></div>' +
-      '<div class="field"><label>最大输出 tokens（可选）</label><input class="input" name="maxOutputTokens" type="number" min="1" placeholder="留空 = 不限制 / 未声明"></div>' +
+      '<div class="field span-2"><div class="flex items-center justify-between gap-2"><label class="checkbox-row"><input type="checkbox" name="autoDiscover" checked> 自动获取上游模型信息</label><button class="btn btn-sm" type="button" data-discovery-refresh>' + icon('refresh') + ' 获取模型</button></div><span class="field-hint" data-discovery-status role="status" aria-live="polite">填写上游地址和 API Key 后自动获取模型、上下文、思考等级与声明协议。</span></div>' +
+      '<div class="field span-2" data-discovery-preview></div>' +
+      '<div class="field span-2"><label>模型 ID 列表 <span class="req">*</span></label><textarea class="textarea" name="models" placeholder="自动获取，或手动填写 model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">每行一个；模型 ID 中的逗号会原样保留。删除不需要的 ID 即可取消导入；保留的模型会带入上游已声明的能力。</span></div>' +
+      '<div class="field"><label>统一上下文窗口（可选）</label><input class="input" name="contextWindow" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
+      '<div class="field"><label>统一最大输出 tokens（可选）</label><input class="input" name="maxOutputTokens" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
       '<div class="field span-2"><label>分组限流</label><span class="field-hint">默认 0 = 无上限；同组所有 Key 共享预算，RPM 按每 60 秒计数，并发包含 SSE 全生命周期。保存后热生效。</span></div>' +
       groupRateLimitFields({}, 'create-group-limits') +
       '<div class="field span-2"><label>虚拟 Key 标签</label><input class="input" name="label" placeholder="默认密钥（留空使用默认标签）"><span class="field-hint">会自动生成一个 mr- 开头的虚拟 Key，保存后立即显示。</span></div>' +
@@ -88,6 +93,8 @@ function openCreateGroupModal() {
       '<div class="span-2">' + keyTokenLimitFields() + '</div>' +
       '<div class="form-error span-2" role="alert"></div>' +
       '<div class="form-actions span-2"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 创建分组</button></div></form>',
+    onMount: modal => { disposeDiscovery = mountGroupDiscovery(modal.querySelector('[data-form="create-group"]')); },
+    onClose: () => { disposeDiscovery?.(); },
   });
 }
 
@@ -110,7 +117,7 @@ function openRouteModal(group, protocol, modelId) {
   const route = modelId ? model?.routes?.[protocol] : group.routes?.[protocol];
   const defaultBase = route?.baseURL || group.routes?.[protocol]?.baseURL || '';
   const protocolOptions = PROTOCOLS.map(function (item) { return '<option value="' + item + '" ' + (item === protocol ? 'selected' : '') + '>' + PROTOCOL_LABEL[item] + '</option>'; }).join('');
-  const authOptions = ['bearer', 'x-api-key'].map(function (value) { return '<option value="' + value + '" ' + ((route?.auth || PROTOCOL_AUTH[protocol]) === value ? 'selected' : '') + '>' + value + '</option>'; }).join('');
+  const authOptions = [...new Set(Object.values(PROTOCOL_AUTH))].map(function (value) { return '<option value="' + value + '" ' + ((route?.auth || PROTOCOL_AUTH[protocol]) === value ? 'selected' : '') + '>' + value + '</option>'; }).join('');
   const keyHint = route?.key ? '当前路由级 Key：' + route.key.masked + '（留空保留）' : '留空则使用分组级上游 Key';
   openModal({
     title: modelId ? '模型路由覆盖' : '分组协议路由', subtitle: modelId ? ('仅对模型 ' + modelId + ' 生效，优先于分组路由') : '为这个协议指定上游 Base URL 与鉴权方式', icon: 'link',
@@ -127,13 +134,13 @@ function openRouteModal(group, protocol, modelId) {
 
 function openModelModal(group, model) {
   const isEdit = Boolean(model);
+  let disposeCatalog;
   const routeBlocks = PROTOCOLS.map(function (protocol) {
     const route = model?.routes?.[protocol];
-    const authOptions = ['bearer', 'x-api-key'].map(function (value) { return '<option value="' + value + '" ' + ((route?.auth || PROTOCOL_AUTH[protocol]) === value ? 'selected' : '') + '>' + value + '</option>'; }).join('');
+    const authOptions = [...new Set(Object.values(PROTOCOL_AUTH))].map(function (value) { return '<option value="' + value + '" ' + ((route?.auth || PROTOCOL_AUTH[protocol]) === value ? 'selected' : '') + '>' + value + '</option>'; }).join('');
     return '<div class="inline-toggle" style="align-items:flex-start;flex-direction:column"><div class="flex justify-between items-center w-full gap-2"><span class="proto proto-' + protocol + '">' + PROTOCOL_LABEL[protocol] + '</span>' + (route ? '<span class="badge badge-purple">已有覆盖</span>' : '<span class="badge">跟随分组</span>') + '</div><div class="form-grid two w-full" style="margin-top:9px"><div class="field span-2"><label>Base URL</label><input class="input" name="route_' + protocol + '_baseURL" value="' + esc(route?.baseURL || '') + '" placeholder="留空跟随分组路由"><span class="field-hint">' + (route?.key ? '现有路由 Key：' + esc(route.key.masked) + '，留空保留。' : '') + '</span></div><div class="field"><label>鉴权</label><select class="select" name="route_' + protocol + '_auth">' + authOptions + '</select></div><div class="field"><label>路由 Key（可选）</label><input class="input" name="route_' + protocol + '_key" type="password" autocomplete="off" placeholder="' + (route?.key ? '保留现有 Key' : '可选') + '"></div><label class="checkbox-row span-2"><input type="checkbox" name="route_' + protocol + '_clear"> 删除这个协议的路由覆盖</label></div></div>';
   }).join('');
   const inputValue = (model?.input || []).join(', ');
-  const reasoning = model?.reasoningEfforts ? JSON.stringify(model.reasoningEfforts, null, 2) : '';
   const defaults = model?.defaults ? JSON.stringify(model.defaults, null, 2) : '';
   openModal({
     title: isEdit ? '编辑模型 · ' + model.id : '添加模型', subtitle: isEdit ? '只修改需要变化的字段；路由覆盖留空即跟随分组。' : '客户端只能看到这里列出的模型 ID。', size: 'wide', icon: 'database',
@@ -142,13 +149,17 @@ function openModelModal(group, model) {
       '<div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc(model?.name || '') + '" placeholder="可选"></div>' +
       '<div class="field span-2"><label>上游模型名（可选）</label><input class="input" name="upstreamModel" value="' + esc(model?.upstreamModel || '') + '" placeholder="留空表示与模型 ID 相同"><span class="field-hint">用于客户端模型名与上游不一致的情况。</span></div>' +
       '<div class="field"><label>上下文窗口</label><input class="input" name="contextWindow" type="number" min="1" value="' + esc(model?.contextWindow ?? '') + '" placeholder="留空 = ∞ / 未声明"></div>' +
+      '<div class="field"><label>最大输入 tokens</label><input class="input" name="maxInputTokens" type="number" min="1" value="' + esc(model?.maxInputTokens ?? '') + '" placeholder="留空 = 未声明"></div>' +
       '<div class="field"><label>最大输出 tokens</label><input class="input" name="maxOutputTokens" type="number" min="1" value="' + esc(model?.maxOutputTokens ?? '') + '" placeholder="留空 = ∞ / 未声明"></div>' +
       '<div class="field span-2"><label>输入模态</label><input class="input" name="input" value="' + esc(inputValue) + '" placeholder="text, image, audio"><span class="field-hint">逗号分隔；仅作为 /v1/models 发现元数据，不做请求转换。</span></div>' +
-      '<div class="field"><label>reasoningEfforts JSON</label><textarea class="textarea" name="reasoningEfforts" placeholder=\'{"low":"low","high":"high"}\'>' + esc(reasoning) + '</textarea></div>' +
-      '<div class="field"><label>defaults JSON</label><textarea class="textarea" name="defaults" placeholder=\'{"responses":{"reasoning":{"effort":"high"}}}\'>' + esc(defaults) + '</textarea></div>' +
+      '<div class="span-2" data-model-reasoning>' + renderReasoningEditor(model) + '</div>' +
+      renderModelCatalog(group, model) +
+      '<details class="field span-2"><summary class="field-hint">高级设置：协议默认参数</summary><textarea class="textarea" name="defaults" aria-label="协议默认参数 JSON" placeholder=\'{"responses":{"reasoning":{"effort":"high"}}}\'>' + esc(defaults) + '</textarea></details>' +
       '<div class="field span-2"><div class="divider-labeled">模型级路由覆盖（可选）</div><div class="settings-stack">' + routeBlocks + '</div></div>' +
       '<div class="form-error span-2" role="alert"></div>' +
       '<div class="form-actions span-2"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' ' + (isEdit ? '保存模型' : '添加模型') + '</button></div></form>',
+    onMount: modal => { const form = modal.querySelector('[data-form="model"]'); mountReasoningEditor(form); disposeCatalog = mountModelCatalog(form); },
+    onClose: () => { disposeCatalog?.(); },
   });
 }
 

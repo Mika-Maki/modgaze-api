@@ -1,4 +1,4 @@
-import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
+import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenLine, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
 /* ---------------- groups page ---------------- */
 function renderGroupsPage() {
   const groups = app.data.groups || [];
@@ -40,6 +40,7 @@ function renderGroupCard(group) {
         <div class="group-metric"><b>${group.virtualKeys.length}</b><span>虚拟 Key</span></div>
         <div class="group-metric"><b data-group-live="${esc(group.id)}">${fmtNum(stats.requests)}</b><span>累计请求</span></div>
       </div>
+      <div class="group-token faint tiny mono" data-group-token-usage="${esc(group.id)}">${renderGroupTokenLine(group.id)}</div>
     </a>
     <div class="group-card-footer">
       <span class="upstream-state">${upstream ? '<i class="dot dot-green"></i><code>' + esc(upstream.masked) + '</code>' : '<i class="dot dot-amber"></i>直通客户端 Key'}</span>

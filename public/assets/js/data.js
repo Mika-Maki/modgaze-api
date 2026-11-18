@@ -1,4 +1,4 @@
-import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
 import { render, renderLoading, renderFatal, showOffline, hideOffline } from "./router.js";
 import { updateLiveStats, updateTokenUsage } from "./views/dashboard.js";
 import { updateTokenBackups } from './views/system.js';
@@ -94,6 +94,9 @@ function startPolling() {
   app.tokenUsage = null;
   app.tokenUsageSession = app.csrf;
   app.tokenUsageError = '';
+  app.groupTokenUsage = null;
+  app.groupTokenUsageSession = app.csrf;
+  app.groupTokenUsageError = '';
   if (!visibilityBound && document.addEventListener) {
     document.addEventListener('visibilitychange', handlePollingVisibility);
     visibilityBound = true;
@@ -111,6 +114,10 @@ function stopPolling() {
   app.tokenUsageSession = null;
   app.tokenUsageLoading = false;
   app.tokenUsageError = '';
+  app.groupTokenUsage = null;
+  app.groupTokenUsageSession = null;
+  app.groupTokenUsageLoading = false;
+  app.groupTokenUsageError = '';
 }
 async function pollStats() {
   clearPollTimer();
@@ -181,6 +188,43 @@ async function loadTokenUsage() {
   }
 }
 
+let groupTokenUsageSequence = 0;
+async function loadGroupTokenUsage() {
+  if (!app.authenticated || !['groups', 'group'].includes(app.route.name)) return false;
+  const sequence = ++groupTokenUsageSequence;
+  const session = app.csrf;
+  const viewSequence = app.viewSequence;
+  const routeName = app.route.name;
+  const routeId = app.route.id || '';
+  // Only the newest request for this session and view may replace the data.
+  const current = () => sequence === groupTokenUsageSequence && session === app.csrf && app.authenticated
+    && app.route.name === routeName && (app.route.id || '') === routeId && viewSequence === app.viewSequence;
+  if (app.groupTokenUsageSession !== session) app.groupTokenUsage = null;
+  app.groupTokenUsageSession = session;
+  app.groupTokenUsageLoading = true;
+  app.groupTokenUsageError = '';
+  updateGroupTokenUsage();
+  try {
+    const payload = await api('/api/token-usage/groups');
+    if (!current()) return false;
+    const usage = payload.usage;
+    const fields = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens', 'requests'];
+    const groups = usage?.groups;
+    const valid = usage && typeof usage.day === 'string' && typeof usage.timeZone === 'string'
+      && groups && typeof groups === 'object' && !Array.isArray(groups)
+      && Object.values(groups).every(group => group && ['today', 'total'].every(period => fields.every(field => Number.isSafeInteger(group[period]?.[field]) && group[period][field] >= 0)));
+    if (!valid) throw new Error('分组 Token 用量数据无效');
+    app.groupTokenUsage = usage;
+    return true;
+  } catch (error) {
+    if (!current()) return false;
+    app.groupTokenUsageError = error.message || '暂时无法加载分组 Token 用量';
+    return false;
+  } finally {
+    if (current()) { app.groupTokenUsageLoading = false; updateGroupTokenUsage(); }
+  }
+}
+
 let tokenBackupsSequence = 0;
 async function loadTokenBackups() {
   if (!app.authenticated || app.route.name !== 'system' || app.route.tab !== 'backups') return false;
@@ -217,4 +261,4 @@ async function createTokenBackup() {
   } finally { app.tokenBackupCreating = false; if (current()) updateTokenBackups(); }
 }
 
-export { loadState, startPolling, stopPolling, pollStats, loadTokenUsage, loadTokenBackups, createTokenBackup };
+export { loadState, startPolling, stopPolling, pollStats, loadTokenUsage, loadGroupTokenUsage, loadTokenBackups, createTokenBackup };

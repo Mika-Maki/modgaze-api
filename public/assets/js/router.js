@@ -3,7 +3,7 @@ import { renderOverview, renderTrafficChart, updateLiveStats } from "./views/das
 import { renderHub, mountHub } from "./views/hub.js";
 import { cleanupOrbit } from "./orbit.js";
 import { standDownCrt } from "./crt.js";
-import { loadTokenUsage, loadTokenBackups } from "./data.js";
+import { loadTokenUsage, loadTokenBackups, loadGroupTokenUsage } from "./data.js";
 import { renderGroupsPage, filterGroups } from "./views/groups.js";
 import { renderGroupDetailPage } from "./views/group-detail.js";
 import { renderKeysPage, filterKeys } from "./views/keys.js";
@@ -66,6 +66,7 @@ function render() {
   view.innerHTML = html;
   if (app.route.name === 'overview') { mountHub(); void loadTokenUsage(); }
   else { cleanupOrbit(); standDownCrt(); }
+  if (app.route.name === 'groups' || app.route.name === 'group') void loadGroupTokenUsage();
   if (app.route.name === 'system' && app.route.tab === 'backups') void loadTokenBackups();
   applyKeyReveals();
   filterGroups();
