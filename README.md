@@ -4,7 +4,7 @@
 
 零第三方依赖，Node.js 22+。默认路由监听 <http://127.0.0.1:8787>，管理台监听 <http://127.0.0.1:8788>。路由按 API key 隔离模型和目标地址；客户端只需要改成本地 base URL，继续发送原来的 key、模型 ID 和原生请求，不需要、也不接受目标 baseURL 参数。
 
-管理台提供完整的本地控制面：上游分组增删改、上游 Key 更新、协议路由、模型目录、虚拟 Key 生成/轮换/撤销、直通 Key、连通性测试、运行参数、配置备份恢复、导入导出、审计与实时流量。管理台本身需要管理员密码登录；密码使用 **scrypt + 随机盐** 做哈希后保存，不存储明文，可在服务器本地重置。通过 Tunnel 访问时，首次设置密码、修改密码和备份下载仍只允许服务器本机执行；常规管理在登录后可用。
+管理台提供完整的本地控制面：上游分组增删改、上游 Key 更新、协议路由、模型目录、虚拟 Key 生成/轮换/撤销、直通 Key、连通性测试、运行参数、配置备份恢复、导入导出、审计与实时流量。管理台本身需要管理员密码登录；密码使用 **scrypt + 随机盐** 做哈希后保存，不存储明文，可在服务器本地重置。通过反向代理访问时，首次设置密码、修改密码和备份下载仍只允许服务器本机执行；常规管理在登录后可用。
 
 ## Quickstart
 
@@ -29,7 +29,7 @@ curl -fsS http://127.0.0.1:8787/v1/models \
   -H "Authorization: Bearer <虚拟 Key>"
 ```
 
-`npm run import` 生成的是占位配置：单个分组指向不可达的 example.invalid，附带一次性打印的本地 key，只用于验证启动、鉴权和 /v1/models；换成真实上游前不会成功转发生成请求。config/local.json 内含真实 key，不要上传或提交。停止服务用 `npm run service:stop`，日志在 run/modgaze.log。需要后端 HTTPS（8786 / 8789）时见 [docs/https.md](docs/https.md)；只把 API 8787 通过 Cloudflare Tunnel 暴露时见 [docs/tunnel.md](docs/tunnel.md)。
+`npm run import` 生成的是占位配置：单个分组指向不可达的 example.invalid，附带一次性打印的本地 key，只用于验证启动、鉴权和 /v1/models；换成真实上游前不会成功转发生成请求。config/local.json 内含真实 key，不要上传或提交。停止服务用 `npm run service:stop`，日志在 run/modgaze.log。需要后端 HTTPS（8786 / 8789）时见 [docs/https.md](docs/https.md)。
 
 ## 启动与管理
 
@@ -56,7 +56,7 @@ npm run service:restart
 npm run service:stop
 ```
 
-前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话。当前 Android 主机另通过 KernelSU `service.d` 启动项目和隧道，配置、日志与禁用方法见 [Android 开机自启](docs/android-autostart.md)。
+前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话。
 
 通过管理台保存配置会热重载路由（正在进行的请求不受影响）。手动改 `config/local.json` 后，可在管理台点「重载配置」或执行 `npm run service:restart`。监听地址/端口和管理台端口变更需要重启进程后生效。npm run import 在配置已存在时不会覆盖；从源文档重建（npm run import:preparation）默认拒绝覆盖，确认后用 `npm run import:preparation -- --force`，会替换手工配置，先自行备份或先点「立即备份」。
 
@@ -73,6 +73,22 @@ npm run service:stop
 - **备份与恢复**：每次写配置前自动备份，保留最近 40 份；可手动打标签、恢复、删除。下载仅限本机控制台，且内容已脱敏（凭证为占位符）。
 - **配置导入导出**：脱敏配置可直接下载；完整配置必须重新输入管理员密码后才会由服务端返回。粘贴/选择 JSON 先校验再导入，校验失败不会写盘。
 - **审计**：保留登录、分组、设置等管理动作历史；新增可配置请求审计，支持 Request IP、Input / Output / Reasoning Token、System Prompt、Model、Group、Key 指纹独立开关，并按 Tunnel 传来的真实 IP 分类。请求审计默认关闭，配置热生效；详见 [请求审计与 Tunnel 真实 IP](docs/request-audit.md)。
+
+### MergedGroup 共享上游池
+
+新建分组时选择 **MergedGroup**，在同一分组中维护多个上游的协议、Base URL 和 API Key 池；每个上游可配置多条 Key。添加或编辑模型时可以绑定指定上游，也可以使用整个共享池。客户端继续使用分组的 MR Key 和本地 Base URL。分组编辑、克隆、启停、模型管理、Key 管理、限流和用量统计沿用普通分组流程。
+
+请求按模型绑定和协议筛选上游，默认顺序使用 URL/Key；成功后保持当前 Key，报错时尝试下一个候选。Key 始终与其配置的 URL 配对，Responses 资源访问固定到创建该 Response 的 URL 和 Key。配置结构、池维护和路由规则见 [MergedGroup 使用说明](docs/merged-groups.md)。
+
+### 模型计价与 Key 金额上限
+
+在「上游分组 → 模型 → 编辑」中，可分别填写每百万输入、缓存输入、输出 Token 的价格，选择 USD 或 CNY，并设置倍率。缓存输入单价留空时按普通输入价计算，倍率留空为 1。未配置价格的模型仍可使用，但不产生金额记录。控制中枢分别展示今日和累计的两种币种，不换汇、不追溯重算旧请求。
+
+例如普通输入 2 USD、缓存输入 0.5 USD、输出 4 USD，倍率 1.25。一次请求有 1000 个输入 Token（含 200 个缓存命中）和 100 个输出 Token，本地结算为 **0.002625 USD**。
+
+在 MR 虚拟 Key 的创建或编辑窗口设置 USD、CNY 各自的累计金额上限；0 或留空表示不限。某币种的已结算费用达到上限时，后续该币种的计价请求返回 `429 billing_quota_exceeded`。已放行请求仍可完成；只结算上游实际报告且可计价的用量，因此这不是供应商账单的硬上限。
+
+Responses 用量按响应生命周期结算：后台任务保留创建时的价格快照，后续获取最终用量时入账；重复 GET、并发轮询和服务重启均不会重复累计。设置 Token 或金额限额的 Key 有待结算后台任务时，新生成请求返回 `429 response_settlement_pending`；读取、取消和完成结算继续可用。JSON、SSE 和压缩响应通过增量提取读取上游用量，大响应不再受原审计缓冲的 1 MiB 门槛影响。恢复方式和升级规则见 [Responses 用量结算](docs/response-accounting.md)。
 
 ### 视觉系统与动效
 
@@ -91,7 +107,7 @@ npm run service:stop
 
 ## 按组并发 / RPM 与管理保护
 
-上游分组的新建、编辑及详情页均可设置共享并发/RPM，`0` 表示无上限（默认）；同组全部 Key 共用配额，不同组独立。管理端另有全局、每来源和登录限额，支持 0 无限；保存热生效，429 返回 Retry-After，轮询自动退避。8787 明文与 Tunnel 回源方式保持不变。配置、默认值及兼容变化见 [安全修复与按组限流](docs/security-limits.md)。
+上游分组的新建、编辑及详情页均可设置共享并发/RPM，`0` 表示无上限（默认）；同组全部 Key 共用配额，不同组独立。管理端另有全局、每来源和登录限额，支持 0 无限；保存热生效，429 返回 Retry-After，轮询自动退避。
 
 ## API
 
@@ -184,10 +200,10 @@ npm run service:restart
 - 默认不注入系统提示词，也不裁剪 messages / input / system / instructions。管理员可为单个模型设置系统提示词并开启非标准回复兼容，见[配置及示例](docs/model-replies.md)。完整会话、工具调用与结果、结构化输出、缓存控制、未知扩展字段按原生 JSON 透传。
 - Chat 的 reasoning_effort、Responses 的 reasoning、Anthropic 的 thinking / output_config 原样转发，显式 null / false / 0 保留。不强制全局 high，不把某个模型的 max 当所有模型通用能力。
 - 图片支持各自协议的原生表示：Chat image_url（远端 URL / data URL）、Responses input_image、Anthropic image.source（base64 / URL）。路由器不下载图片、不转码、不剥离图片块；是否支持该输入由上游模型决定。
-- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应会过滤上游私有元数据：客户端不会收到 `codex.rate_limits` 或 `codex.response.metadata` 事件，其中的套餐、内部模型名和轮次状态也不会随事件返回。开启回复兼容时，先用模型指定的密钥还原加密回复，再过滤无关密文；未开启时仍按敏感数据处理。依赖原始加密推理内容做无状态续接的客户端需改用受支持的 `previous_response_id`。公开的文本增量、工具参数、usage 和结束帧保留。响应仍受解压后体积和超时限制，HTTP 4xx/5xx 中的当前 upstreamModel 会还原为本地模型名。HTTP 200 的 SSE 内部错误事件暂不做模型名还原。
+- 请求 JSON 在校验后规范化转发，避免重复 model / token / 对象引用字段被上游按不同规则解释；保留原生字段语义，配置 upstreamModel 或 defaults 时再应用对应覆盖/默认值。响应会过滤上游私有元数据：客户端不会收到 `codex.rate_limits` 或 `codex.response.metadata` 事件，其中的套餐、内部模型名和轮次状态也不会随事件返回。成功的 Responses 响应按协议位置选择性保留工具参数、加密参数标记、消息/推理/压缩的 `encrypted_content` 及其对应流式载荷，支持子代理通信和加密状态续接；中转不解密这些协议载荷。普通文本、metadata、错误响应、审计和管理台预览中的 Fernet 密文仍会脱敏，已配置凭证的过滤仍适用于整条响应。开启回复兼容时，模型指定的密钥仅用于还原非标准的加密公开答复，见[回复兼容](docs/model-replies.md)。公开的文本增量、usage 和结束帧保留。响应仍受解压后体积和超时限制，HTTP 4xx/5xx 中的当前 upstreamModel 会还原为本地模型名。HTTP 200 的 SSE 内部错误事件暂不做模型名还原。
 - /v1/models 给出 context_window、max_output_tokens、input_modalities、reasoning_efforts、metadata_source、supported_endpoints。上下文容量是配置/本地适配器声明，**不是远端实测**；不会把容量误填成生成 max_tokens，不做估算 token 截断。
 - 模型编辑器提供 **OpenAI Standard**（off、low、medium、high、xhigh、max）和 **OpenAI Light**（无 xhigh）。选择并保存预设后，Responses 的 `reasoning.effort: "off"` 和 Chat Completions 的 `reasoning_effort: "off"` 都会在各自原字段改为 `"none"`；未指定不注入，其他显式值原样转发。预设不代表上游保证支持 `none`、`max` 或其他等级。旧版文本 `/v1/completions` 不提供原生思考字段，预设不对它转写。未启用预设的自定义 `reasoningEfforts` 仍仅作为目录声明。
-- Responses 生命周期和 previous_response_id 通过调用 Key、分组、创建时模型路由及上游凭据指纹校验所有权；不同 Key 不互读，未知对象返回 404。所有权账本仅在内存保留（最多 10000 条，1 小时），重启前/过期/淘汰对象拒绝访问；未实现归属映射的 conversation / item_reference 引用拒绝，不再直接透传。文件 ID、向量库 ID、已有容器、保存的 Prompt ID 和 Chat 音频 ID 等未记账上游资源引用也在转发前拒绝（403 / resource_reference_error）；内联文件/图片/音频、普通文本、工具 schema 与参数不受影响。Code Interpreter 仅允许无资源引用的显式 auto 容器。详见 [资源授权与部署加固](docs/security-limits.md#资源引用默认拒绝)。
+- Responses 生命周期和 previous_response_id 通过调用 Key、分组、创建时模型路由及上游凭据指纹校验所有权；不同 Key 不互读，未知对象返回 404。服务将真实上游响应 ID 的归属记录保存在私有的 run/response-scope/ 目录（最多 10000 条，有效期 1 小时）。同一调用方可在服务重启后继续引用尚未过期的 ID。旧版本的内存记录无法补录；过期、淘汰或由兼容层临时生成的 ID 不可复用。未实现归属映射的 conversation / item_reference 引用拒绝，不再直接透传。文件 ID、向量库 ID、已有容器、保存的 Prompt ID 和 Chat 音频 ID 等未记账上游资源引用也在转发前拒绝（403 / resource_reference_error）；内联文件/图片/音频、普通文本、工具 schema 与参数不受影响。Code Interpreter 仅允许无资源引用的显式 auto 容器。
 
 ## 服务端配置
 
@@ -233,7 +249,7 @@ baseURL 使用 API 前缀而不是完整端点：/v1 不再重复追加；根域
 
 未知 key=401，未授权模型=404，非法 JSON/路由参数=400，请求体接收超时=408，请求体超限=413，不支持压缩请求体=415，连接失败=502，未开始响应前的超时=504。流已经开始后发生异常会断开，不伪造成功结束帧。上游错误状态、错误正文、Retry-After、限流头原样返回；因此上游正文自己包含的域名等信息并不被路由器审查/清洗。
 
-不跟随上游重定向、不自动重试生成请求、不做跨供应商降级，以避免泄漏凭证、重复计费和对话串组。路由绑定 loopback；管理台只绑定 loopback 且需要登录，不开放任意 URL 转发，不自动读取/跟随客户端传入的 base_url。默认无 CORS，仅面向本地后端/SDK。非流式请求正文在内存中受限缓冲，流式响应不整段缓存。未实现 token 计费、全局并发配额、文件上传、Realtime/WebSocket、跨协议转换或本地持久对话库。管理台不设置 Token 使用上限；各模型的上下文/输出上限只是发现元数据，由上游真实能力决定。
+普通分组保持单次转发；MergedGroup 在已配置的候选池内执行顺序故障切换，流已开始后不重放。Responses 资源归属及执行结果不确定的幂等重试保持原路由。上游重定向不被跟随。路由绑定 loopback；管理台只绑定 loopback 且需要登录，不开放任意 URL 转发，不自动读取/跟随客户端传入的 base_url。默认无 CORS，仅面向本地后端/SDK。非流式请求正文在内存中受限缓冲，流式响应不整段缓存。文件上传、Realtime/WebSocket、跨协议转换和本地持久对话库不在当前接口范围内。
 
 ## 文件
 
@@ -262,8 +278,6 @@ baseURL 使用 API 前缀而不是完整端点：/v1 不再重复追加；根域
 - test/admin-auth.test.mjs、test/admin.test.mjs：密码哈希、登录/CSRF、管理 CRUD、备份、上游测试回归。
 - .github/workflows/ci.yml：GitHub Actions 流水线，在 Node 22/24/26 上执行 npm test。
 - docs/https.md：HTTPS/TLS 配置教程（证书生成、监听配置、客户端信任、管理台 TLS）。
-- docs/tunnel.md：Cloudflare Tunnel 只暴露 API 8787 的配置、常驻脚本与 fake-ip 处理。
-- tunnelup.sh：一键启动 Modgaze + Cloudflare named tunnel（token 模式），支持 start/stop/status/url。
 - config/example.json：无真实密钥的独立配置示例。
 
 验证使用 npm test；它不验证真实供应商当前可用性、实际上下文窗口或账单。远端鉴权、余额、模型权限仍由对应供应商判断。

@@ -73,7 +73,7 @@
 如使用Linux logrotate，可为实际安装路径配置下面的独立规则（示例安装路径为 `/opt/modgaze`，部署时替换，不是当前实例路径；本项目不会自动安装系统规则）：
 
 ```conf
-/opt/modgaze/run/modgaze.log /opt/modgaze/run/modgaze-tunnelup.log /opt/modgaze/run/cloudflared-tunnelup.log {
+/opt/modgaze/run/modgaze.log {
     daily
     maxsize 50M
     rotate 7
