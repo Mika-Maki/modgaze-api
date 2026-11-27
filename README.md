@@ -1,5 +1,7 @@
 # Modgaze 本地后端与 WebUI 控制台
 
+更新记录与升级说明见 [Changelog](CHANGELOG.md)。
+
 [![CI](https://github.com/Mika-Maki/modgaze-api/actions/workflows/ci.yml/badge.svg)](https://github.com/Mika-Maki/modgaze-api/actions/workflows/ci.yml)
 
 零第三方依赖，Node.js 22+。默认路由监听 <http://127.0.0.1:8787>，管理台监听 <http://127.0.0.1:8788>。路由按 API key 隔离模型和目标地址；客户端只需要改成本地 base URL，继续发送原来的 key、模型 ID 和原生请求，不需要、也不接受目标 baseURL 参数。
