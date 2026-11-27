@@ -1,8 +1,7 @@
 import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
 import { startPolling, stopPolling, loadState } from "./data.js";
 import { standDownCrt, primeCrt } from "./crt.js";
-
-const CARD_HEAD = '<div class="auth-card-head"><span>MODGAZE://LOCAL</span><span class="auth-card-led"><i></i>LINK</span></div>';
+import { stopEye } from "./eye.js";
 
 function showAuth(mode = 'login', options = {}) {
   app.authenticated = false;
@@ -13,10 +12,11 @@ function showAuth(mode = 'login', options = {}) {
   app.pendingImport = null;
   app.reveals.clear();
   // Hidden DOM can still contain revealed credentials and password fields.
+  stopEye();
   const view = $('#view');
   if (view) view.innerHTML = '';
   stopPolling();
-  standDownCrt();
+  standDownCrt({ endSession: !options.network });
   $('#app').classList.add('hidden');
   const auth = $('#auth-screen');
   auth.classList.add('is-powered');
@@ -27,10 +27,9 @@ function showAuth(mode = 'login', options = {}) {
   resetHint.classList.add('hidden');
   if (mode === 'setup') {
     card.innerHTML = `
-      ${CARD_HEAD}
       <div class="auth-kicker"><i></i>FIRST-RUN SETUP</div>
-      <h2 class="auth-title">建立第一枚凭证</h2>
-      <p class="auth-sub">这是第一次打开控制台。密码以 scrypt + 随机盐哈希后写入本地，控制台永远不会储存明文。</p>
+      <h2 class="auth-title">初始化控制台</h2>
+      <p class="auth-sub">设置本机管理员密码，用于以后登录。</p>
       <form class="auth-form" data-form="auth-setup">
         <div class="field">
           <label for="auth-password"><span class="field-tag">PASSPHRASE</span>管理员密码 <span class="req">*</span></label>
@@ -56,7 +55,6 @@ function showAuth(mode = 'login', options = {}) {
       </form>`;
   } else if (options.broken) {
     card.innerHTML = `
-      ${CARD_HEAD}
       <div class="auth-alert-icon">${icon('alert')}</div>
       <div class="auth-kicker"><i></i>AUTHENTICATION</div>
       <h2 class="auth-title">管理员密码文件异常</h2>
@@ -65,7 +63,6 @@ function showAuth(mode = 'login', options = {}) {
     `;
   } else if (options.network) {
     card.innerHTML = `
-      ${CARD_HEAD}
       <div class="auth-alert-icon">${icon('alert')}</div>
       <div class="auth-kicker"><i></i>CONNECTION</div>
       <h2 class="auth-title">无法连接管理台</h2>
@@ -74,10 +71,8 @@ function showAuth(mode = 'login', options = {}) {
     `;
   } else {
     card.innerHTML = `
-      ${CARD_HEAD}
       <div class="auth-kicker"><i></i>ACCESS TERMINAL</div>
-      <h2 class="auth-title">控制台接入</h2>
-      <p class="auth-sub">输入管理员密码以打开本地控制面。会话保存在 HttpOnly Cookie 中，写操作附带 CSRF 令牌。</p>
+      <h2 class="auth-title">登录控制台</h2>
       <form class="auth-form" data-form="auth-login">
         <div class="field">
           <label for="auth-password"><span class="field-tag">PASSPHRASE</span>管理员密码</label>
@@ -88,11 +83,15 @@ function showAuth(mode = 'login', options = {}) {
           </div>
         </div>
         <div class="form-error" role="alert"></div>
-        <button class="btn auth-submit" type="submit">${icon('key')} 认证</button>
+        <button class="btn auth-submit" type="submit">${icon('key')} 登录</button>
         <div class="auth-meta"><span>本地会话 · 12 小时绝对过期</span><button type="button" data-action="show-reset-help">忘记密码？</button></div>
       </form>`;
   }
-  setTimeout(() => $('#auth-password')?.focus(), 120);
+  const focusTarget = card.querySelector('input') || card.querySelector('button') || card.querySelector('.auth-title');
+  if (focusTarget) {
+    if (focusTarget.matches('.auth-title')) focusTarget.tabIndex = -1;
+    requestAnimationFrame(() => { if (!auth.classList.contains('hidden')) focusTarget.focus({ preventScroll: true }); });
+  }
 }
 function sessionExpired() {
   if (!app.authenticated) return;
@@ -134,7 +133,7 @@ async function enterApp({ verifySession = false } = {}) {
   app.authenticated = true;
   $('#auth-screen').classList.add('hidden');
   $('#auth-screen').classList.remove('is-powered');
-  primeCrt({ restart: true });
+  primeCrt({ newLogin: verifySession });
   $('#app').classList.remove('hidden');
   startPolling();
   await loadState();

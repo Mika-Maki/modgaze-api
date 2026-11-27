@@ -4,6 +4,7 @@ import { groupById, httpError, resolvedGroupById } from './admin-store.mjs';
 import { secretRedactor } from './secrets.mjs';
 import { cleanResponseJSON } from './response-privacy.mjs';
 import { catalogHeaders, catalogURL } from './admin-discovery.mjs';
+import { availableRoutes, isMergedGroup } from './merged-group.mjs';
 
 async function readLimited(response, limit, { requireComplete = false } = {}) {
   const reader = response.body?.getReader();
@@ -76,20 +77,20 @@ export function createGroupTest({ store }) {
     const resolvedGroup = resolvedGroupById(snapshot.resolved, target.id) ?? target;
     const mode = body.mode === 'generate' ? 'generate' : 'models';
     const requestedProtocol = body.protocol ? assertProtocol(body.protocol) : null;
-    const allowed = (m, p) => (!m?.supportedProtocols || m.supportedProtocols.includes(p)) && (m?.routes?.[p] ?? target.routes?.[p]);
+    const allowed = (m, p) => availableRoutes(m, target, p)[0];
     const model = body.model ? target.models?.find(item => item.id === body.model)
       : target.models?.find(m => requestedProtocol ? allowed(m, requestedProtocol) : PROTOCOLS.some(p => allowed(m, p)));
     if (body.model && !model) throw httpError(404, '分组中不存在该模型：' + body.model);
     const resolvedModel = model ? resolvedGroup.models?.find(item => item.id === model.id) : null;
-    const protocols = PROTOCOLS.filter(protocol => mode === 'models' && !body.model ? (model?.routes?.[protocol] ?? target.routes?.[protocol]) : allowed(model, protocol));
+    const protocols = PROTOCOLS.filter(protocol => availableRoutes(model ?? (mode === 'models' ? {} : null), target, protocol, { ignoreSupported: mode === 'models' && !body.model }).length);
     const protocol = requestedProtocol ?? protocols[0] ?? null;
     if (!protocol) throw httpError(400, '该模型/分组没有可用协议路由');
     if (!protocols.includes(protocol)) throw httpError(400, '该模型没有 ' + protocol + ' 路由');
-    const route = model?.routes?.[protocol] ?? target.routes?.[protocol];
-    const resolvedRoute = resolvedModel?.routes?.[protocol] ?? resolvedGroup.routes?.[protocol] ?? route;
+    const route = availableRoutes(model ?? {}, target, protocol, { ignoreSupported: mode === 'models' })[0];
+    const resolvedRoute = availableRoutes(resolvedModel ?? {}, resolvedGroup, protocol, { ignoreSupported: mode === 'models' })[0] ?? route;
     const upstreamKey = resolvedRoute.upstreamApiKey ?? resolvedGroup.upstreamApiKey;
     if (!upstreamKey) throw httpError(400, '未配置上游 Key；此路由只能直传客户端 Key，管理台无法代为测试');
-    const headers = catalogHeaders(protocol, resolvedRoute.auth ?? route.auth, upstreamKey);
+    const headers = catalogHeaders(protocol, resolvedRoute.auth ?? route.auth, upstreamKey, resolvedRoute);
     let endpoint;
     let requestInit = { method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(30000) };
     if (mode === 'models') {
@@ -103,6 +104,7 @@ export function createGroupTest({ store }) {
     }
     const credentials = snapshot.resolved.groups.flatMap(group => [
       group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []),
+      ...(group.upstreams ?? []).flatMap(upstream => upstream.apiKeys ?? []),
       ...Object.values(group.routes ?? {}).map(item => item?.upstreamApiKey),
       ...(group.models ?? []).flatMap(item => Object.values(item.routes ?? {}).map(route => route?.upstreamApiKey)),
     ]).filter(value => typeof value === 'string');
@@ -126,18 +128,27 @@ export function createGroupTest({ store }) {
 // An administrator explicitly selects these paid calls. Never follow redirects,
 // try arbitrary URLs/credentials or persist guesses based on an HTTP status.
 export async function probeModelProtocols(group, body, { fetchImpl = fetch, signal } = {}) {
-  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['model','upstreamModel','protocols'].includes(k))) throw httpError(400, '仅接受模型 ID 和待实测的协议');
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['model','upstreamModel','protocols','upstreamIds'].includes(k))) throw httpError(400, '仅接受模型 ID、待实测的协议和共享上游绑定');
   const validName = x => typeof x === 'string' && x.length > 0 && x.length <= 200 && !/[\s\x00-\x1f\x7f]/.test(x);
   if (!validName(body.model) || (body.upstreamModel !== undefined && !validName(body.upstreamModel))) throw httpError(400, '请填写有效模型 ID');
   if (!Array.isArray(body.protocols) || !body.protocols.length || body.protocols.length > PROTOCOLS.length || body.protocols.some(p => !PROTOCOLS.includes(p))) throw httpError(400, '请明确选择要实测的协议');
   const existing = group.models?.find(m => m.id === body.model);
+  let draft = existing ?? { id: body.model };
+  if (Object.hasOwn(body, 'upstreamIds')) {
+    if (!isMergedGroup(group) || !Array.isArray(body.upstreamIds) ||
+      new Set(body.upstreamIds).size !== body.upstreamIds.length ||
+      body.upstreamIds.some(id => typeof id !== 'string' || !group.upstreams?.some(upstream => upstream.id === id))) {
+      throw httpError(400, '共享上游绑定必须是已保存的 MergedGroup 上游 ID 列表');
+    }
+    draft = { ...draft, upstreamIds: body.upstreamIds };
+  }
   const model = body.upstreamModel ?? existing?.upstreamModel ?? body.model;
   const tests = [...new Set(body.protocols)].map(protocol => {
-    const route = existing?.routes?.[protocol] ?? group.routes?.[protocol];
+    const route = availableRoutes(draft, group, protocol, { ignoreSupported: true })[0];
     if (!route) throw httpError(400, '未配置 ' + protocol + ' 路由');
     const key = route.upstreamApiKey ?? group.upstreamApiKey;
     if (!key) throw httpError(400, '未配置上游 Key，不会用客户端 Key 实测');
-    const headers = { ...catalogHeaders(protocol, route.auth, key), 'content-type': 'application/json' };
+    const headers = { ...catalogHeaders(protocol, route.auth, key, route), 'content-type': 'application/json' };
     const [path, payload] = probeRequest(protocol, model, { prompt: protocol === 'images' ? 'A small plain blue circle.' : 'Hi', maxTokens: 16 });
     return { protocol, endpoint: probeURL(route.baseURL, path, protocol), headers, payload };
   });

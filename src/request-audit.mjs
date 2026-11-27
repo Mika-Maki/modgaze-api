@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { Transform } from 'node:stream';
 import { redactFernet } from './response-privacy.mjs';
+import { createUsageProjection } from './usage-projection.mjs';
 
 const FIELD_DEFAULTS = Object.freeze({
   requestIp: true, inputTokens: true, outputTokens: true, systemPrompt: false,
@@ -106,7 +107,7 @@ function usageFields(parsed) {
 // Observes only JSON bodies and SSE frames. One bounded byte buffer avoids
 // unbounded fragment arrays, unterminated lines and split UTF-8 decoding errors.
 // Oversized JSON is ignored; oversized SSE frames are skipped until a blank line.
-export function createAuditObserver(contentType, onUsage, { tokenUsage = false, protocol } = {}) {
+export function createAuditObserver(contentType, onUsage, { tokenUsage = false, protocol, onResponseState, onProtocolError } = {}) {
   const type = typeof contentType === 'string' ? contentType.trim() : '';
   const sse = /^text\/event-stream(?:\s*;|$)/i.test(type);
   const json = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(type);
@@ -148,15 +149,24 @@ export function createAuditObserver(contentType, onUsage, { tokenUsage = false, 
     } else if (rawUsage.total !== undefined) result.totalTokens = rawUsage.total;
     return result;
   }
-  function parse(text) {
+  function acceptUsage(parsed) {
     try {
-      const parsed = JSON.parse(text);
+      if (parsed?.error || parsed?.type === 'error' || parsed?.type === 'response.failed' || parsed?.response?.status === 'failed') onProtocolError?.();
       const fields = protocol === 'google' ? googleUsage(parsed) : tokenUsage ? tokenFields(parsed) : usageFields(parsed);
+      if (protocol === 'responses' && onResponseState) {
+        const status = parsed.response?.status ?? parsed.status ?? (/^response\.(completed|incomplete|failed|cancelled|queued|in_progress|created)$/.exec(parsed.type ?? '')?.[1]);
+        if (['completed', 'incomplete', 'failed', 'cancelled', 'queued', 'in_progress', 'created'].includes(status)) {
+          onResponseState({ status, hasUsage: Object.keys(fields).some(field => field !== 'reasoningTokens') });
+        }
+      }
       if (!Object.keys(fields).length) return;
       latest = { ...latest, ...fields };
       onUsage?.({ ...latest });
     } catch { /* Malformed upstream data or audit callbacks cannot break traffic. */ }
   }
+  // Accounting cannot inherit the audit preview's document-size cutoff.
+  if (tokenUsage) return createUsageProjection(contentType, acceptUsage);
+  function parse(text) { try { acceptUsage(JSON.parse(text)); } catch {} }
   function append(bytes) {
     if (overflow || bytes.length === 0) return;
     if (length + bytes.length > MAX_PARSE_BYTES) {

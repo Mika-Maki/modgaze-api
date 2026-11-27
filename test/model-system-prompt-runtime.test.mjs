@@ -33,7 +33,7 @@ test('Responses instructions only reach upstream; JSON/SSE, saved GET after relo
   const upstream=await listen(t,http.createServer(async (req,res)=>{
     if(req.method==='POST'){const data=[];for await(const c of req)data.push(c);last=JSON.parse(Buffer.concat(data));}
     const response={object:'response',id:'resp_prompt_test',instructions:last.instructions};
-    if(last.stream&&req.method==='POST'){res.setHeader('content-type','text/event-stream');res.end('event: response.completed\ndata: '+JSON.stringify({type:'response.completed',response})+'\n\n');}
+    if(last.stream&&req.method==='POST'){res.setHeader('content-type','text/event-stream');res.end('event: response.completed\ndata: '+JSON.stringify({type:'response.completed',response})+'\n\ndata: [DONE]\n\n');}
     else{res.setHeader('content-type','application/json');res.end(JSON.stringify(response));}
   }));
   const cfg=systemPrompt=>({audit:{enabled:true,fields:{systemPrompt:true}},groups:[{id:'g',apiKeys:['client-prompt-test'],routes:{responses:{baseURL:upstream}},models:[{id:'model',systemPrompt}]}]});
@@ -44,6 +44,7 @@ test('Responses instructions only reach upstream; JSON/SSE, saved GET after relo
     assert.equal(last.instructions,expected===null?prompt:prompt+'\n\n'+expected);
   }
   const event=await(await post({instructions:'caller',stream:true})).text(); assert.ok(!event.includes(prompt));assert.match(event,/"instructions":"caller"/);
+  assert.ok(event.endsWith('data: [DONE]\n\n'));
   router.reload(cfg('new synthetic prompt'));
   assert.equal((await(await fetch(base+'/v1/responses/resp_prompt_test',{headers})).json()).instructions,'caller');
   for(const path of ['/v1/models','/v1/models/model'])assert.ok(!(await(await fetch(base+path,{headers})).text()).includes('new synthetic prompt'));

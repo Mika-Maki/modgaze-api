@@ -1,5 +1,5 @@
-import { groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
-import { mountGroupDiscovery, renderModelCatalog, mountModelCatalog } from './model-discovery.js';
+import { canCreateVirtualKey, directKeyHint, billingCards, billingAmount, validBilling, tokenUsageCards, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { mountBulkCatalog, mountGroupDiscovery, renderModelCatalog, renderModelProtocolFields, mountModelCatalog } from './model-discovery.js';
 import { renderReasoningEditor, mountReasoningEditor } from './reasoning.js';
 /* ---------------- command palette ---------------- */
 function openCommandPalette() {
@@ -69,6 +69,14 @@ function keyTokenLimitFields(limits = {}) {
   const labels = { totalTokens: 'Total Token 总额度', inputTokens: 'In Token 输入额度', outputTokens: 'Out Token 输出额度', cachedTokens: 'Cached Token 缓存额度', dayTokens: 'Day Token 每日额度' };
   return '<fieldset class="form-grid" style="border:0;padding:0;margin:0"><legend class="field-hint" style="padding:0 0 10px">MR Key Token 限额 · 留空或 0 表示不限；每日按服务器本地时区重置。Cached 已含在 In 中。</legend>' + Object.entries(labels).map(([name, label]) => '<div class="field"><label for="key-limit-' + name + '">' + label + '</label><input class="input" id="key-limit-' + name + '" name="tokenLimit_' + name + '" type="number" min="0" max="9007199254740991" step="1" value="' + esc(limits[name] || '') + '" placeholder="不限"></div>').join('') + '</fieldset>';
 }
+function keyBillingLimitFields(limits = {}) {
+  const fields = ['USD', 'CNY'].map(currency => '<div class="field"><label for="key-billing-' + currency + '">' + currency + ' 累计金额上限</label><input class="input" type="number" min="0" max="9007199.254740" step="0.000001" id="key-billing-' + currency + '" name="billingLimit_' + currency + '" value="' + esc(limits?.[currency] || '') + '" placeholder="不限"></div>').join('');
+  return '<fieldset class="form-grid"><legend>MR Key 金额上限（可选）</legend>' + fields + '<span class="field-hint">两种币种分别累计，不换汇。留空或 0 表示该币种不限。按已结算的上游用量检查后续请求；已在途请求仍可完成。这不是上游账单的费用保证。</span></fieldset>';
+}
+function modelPricingFields(pricing) {
+  const inputs = [['inputPerMillion', '输入单价', '必填'], ['outputPerMillion', '输出单价', '必填'], ['cachedInputPerMillion', '缓存输入单价', '默认使用输入单价'], ['multiplier', '计费倍率', '默认 1']];
+  return '<fieldset class="form-grid two span-2"><legend>模型计价（可选）</legend><div class="field span-2"><label for="model-currency">结算币种</label><select class="select" id="model-currency" name="pricingCurrency">' + ['USD', 'CNY'].map(currency => '<option value="' + currency + '"' + (pricing?.currency === currency ? ' selected' : '') + '>' + currency + '</option>').join('') + '</select><span class="field-hint">单价按每百万 Token 填写。输入和输出单价均填 0 表示免费；清空所有单价和倍率则不计价。修改不影响历史结算。</span></div>' + inputs.map(([field, label, hint]) => '<div class="field"><label for="model-price-' + field + '">' + label + '</label><input class="input" type="number" min="0" max="1000000" step="0.000001" id="model-price-' + field + '" name="pricing_' + field + '" value="' + esc(pricing?.[field] ?? '') + '" placeholder="' + hint + '"></div>').join('') + '</fieldset>';
+}
 function openCreateGroupModal() {
   const id = nextGroupId();
   let disposeDiscovery;
@@ -76,6 +84,7 @@ function openCreateGroupModal() {
   openModal({
     title: '新建上游分组', subtitle: '一个分组 = 一套上游凭证 + 路由 + 模型目录。保存后立即生效。', size: 'wide', icon: 'plus',
     body: '<form class="form-grid two" data-form="create-group" id="create-group-form">' +
+      '<label class="field span-2">分组类型<select class="select" name="type"><option value="standard">普通分组</option><option value="merged">MergedGroup · 共享上游池</option></select></label><template data-new-pool></template>' +
       '<div class="field"><label>分组 ID <span class="req">*</span></label><input class="input" name="id" value="' + esc(id) + '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"><span class="field-hint">字母、数字、点、下划线、短横线；作为内部标识。</span></div>' +
       '<div class="field"><label>展示名称</label><input class="input" name="name" placeholder="例如：OpenAI 官方、Kimi 高速通道"></div>' +
       '<div class="field span-2"><label>上游 Base URL <span class="req">*</span></label><input class="input" name="baseURL" placeholder="https://api.example.com/v1" required><span class="field-hint">API 前缀，不要填写 /chat/completions 或 /messages 完整路径。</span></div>' +
@@ -84,16 +93,18 @@ function openCreateGroupModal() {
       '<div class="field span-2"><div class="flex items-center justify-between gap-2"><label class="checkbox-row"><input type="checkbox" name="autoDiscover" checked> 自动获取上游模型信息</label><button class="btn btn-sm" type="button" data-discovery-refresh>' + icon('refresh') + ' 获取模型</button></div><span class="field-hint" data-discovery-status role="status" aria-live="polite">填写上游地址和 API Key 后自动获取模型、上下文、思考等级与声明协议。</span></div>' +
       '<div class="field span-2" data-discovery-preview></div>' +
       '<div class="field span-2"><label>模型 ID 列表 <span class="req">*</span></label><textarea class="textarea" name="models" placeholder="自动获取，或手动填写 model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">每行一个；模型 ID 中的逗号会原样保留。删除不需要的 ID 即可取消导入；保留的模型会带入上游已声明的能力。</span></div>' +
+      '<details class="field span-2"><summary>高级配置：能力覆盖、限流与虚拟 Key</summary><div class="form-grid two">' +
       '<div class="field"><label>统一上下文窗口（可选）</label><input class="input" name="contextWindow" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
       '<div class="field"><label>统一最大输出 tokens（可选）</label><input class="input" name="maxOutputTokens" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
       '<div class="field span-2"><label>分组限流</label><span class="field-hint">默认 0 = 无上限；同组所有 Key 共享预算，RPM 按每 60 秒计数，并发包含 SSE 全生命周期。保存后热生效。</span></div>' +
       groupRateLimitFields({}, 'create-group-limits') +
       '<div class="field span-2"><label>虚拟 Key 标签</label><input class="input" name="label" placeholder="默认密钥（留空使用默认标签）"><span class="field-hint">会自动生成一个 mr- 开头的虚拟 Key，保存后立即显示。</span></div>' +
       '<div class="span-2">' + keyExpiryField() + '</div>' +
-      '<div class="span-2">' + keyTokenLimitFields() + '</div>' +
+      '<div class="span-2">' + keyTokenLimitFields() + keyBillingLimitFields() + '</div>' +
+      '</div></details>' +
       '<div class="form-error span-2" role="alert"></div>' +
       '<div class="form-actions span-2"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 创建分组</button></div></form>',
-    onMount: modal => { disposeDiscovery = mountGroupDiscovery(modal.querySelector('[data-form="create-group"]')); },
+    onMount: modal => { const form = modal.querySelector('[data-form="create-group"]'); disposeDiscovery = mountGroupDiscovery(form); form.querySelector('[data-new-pool]').insertAdjacentHTML('afterend', poolEditor()); mountPool(form); },
     onClose: () => { disposeDiscovery?.(); },
   });
 }
@@ -101,7 +112,8 @@ function openCreateGroupModal() {
 function openEditGroupModal(group) {
   openModal({
     title: '编辑分组', subtitle: '修改展示名、内部 ID 或分组限流；保存后立即生效。重命名不会影响已有 Key。', icon: 'edit',
-    body: '<form class="form-grid" data-form="group-basic" data-group="' + esc(group.id) + '">' +
+    body: '<form class="form-grid" data-form="group-basic" data-group-type="' + esc(group.type || 'standard') + '" data-group="' + esc(group.id) + '">' +
+      (group.type === 'merged' ? poolEditor(group.upstreams) : '') +
       '<div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc(group.name) + '" maxlength="80"></div>' +
       '<div class="field"><label>分组 ID</label><input class="input" name="newId" value="' + esc(group.id) + '" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"><span class="field-hint">修改后 URL 与配置中的 ID 会同步变化。</span></div>' +
       '<div class="field"><label>分组限流</label><span class="field-hint">0 = 无上限；同组所有 Key 共享预算。RPM 按每 60 秒计数，并发包含 SSE 全生命周期。</span></div>' +
@@ -109,6 +121,7 @@ function openEditGroupModal(group) {
       '<label class="switch"><input type="checkbox" name="enabled" ' + (group.enabled ? 'checked' : '') + '><span class="track"></span><span>允许这个分组接受客户端请求</span></label>' +
       '<div class="form-error" role="alert"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 保存</button></div></form>',
+    onMount: modal => { if (group.type === 'merged') mountPool(modal.querySelector('form')); },
   });
 }
 
@@ -143,84 +156,128 @@ function openModelModal(group, model) {
   const inputValue = (model?.input || []).join(', ');
   const defaults = model?.defaults ? JSON.stringify(model.defaults, null, 2) : '';
   openModal({
-    title: isEdit ? '编辑模型 · ' + model.id : '添加模型', subtitle: isEdit ? '只修改需要变化的字段；路由覆盖留空即跟随分组。' : '客户端只能看到这里列出的模型 ID。', size: 'wide', icon: 'database',
+    title: isEdit ? '编辑模型 · ' + model.id : '添加模型', subtitle: isEdit ? '只修改需要变化的字段；路由覆盖留空即跟随分组。' : '默认从已保存的 Provider 获取模型与能力，选择后即可保存。', size: 'wide', icon: 'database',
     body: '<form class="form-grid two" data-form="model" data-group="' + esc(group.id) + '" data-model-id="' + esc(model?.id || '') + '">' +
+      (isEdit ? '' : renderModelCatalog(group, model)) +
       '<div class="field"><label>模型 ID <span class="req">*</span></label><input class="input" name="id" value="' + esc(model?.id || '') + '" required><span class="field-hint">客户端请求里的 model 字段。</span></div>' +
       '<div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc(model?.name || '') + '" placeholder="可选"></div>' +
+      (isEdit ? renderModelCatalog(group, model) : '') + renderModelProtocolFields(group, model) +
+      '<details class="field span-2"><summary>高级配置：能力、提示词与路由</summary><div class="form-grid two">' +
       '<div class="field span-2"><label>上游模型名（可选）</label><input class="input" name="upstreamModel" value="' + esc(model?.upstreamModel || '') + '" placeholder="留空表示与模型 ID 相同"><span class="field-hint">用于客户端模型名与上游不一致的情况。</span></div>' +
       '<div class="field span-2"><label for="model-system-prompt">模型系统提示词（可选）</label><textarea class="textarea" id="model-system-prompt" name="systemPrompt" maxlength="65536" rows="4">\n' + esc(model?.systemPrompt ?? '') + '</textarea><span class="field-hint">留空时不添加模型提示词。</span></div>' +
       '<label class="checkbox-row span-2"><input type="checkbox" name="responseCompatibility"' + (model?.responseCompatibility ? ' checked' : '') + '> 启用响应兼容处理</label>' +
       '<div class="field span-2"><label for="model-fernet-env">Fernet 密钥环境变量名（可选）</label><input class="input" id="model-fernet-env" name="fernetKeyEnv" maxlength="128" pattern="[A-Za-z_][A-Za-z0-9_]*" value="' + esc(model?.fernetKeyEnv ?? '') + '" placeholder="例如 MODGAZE_FERNET_KEY" autocomplete="off" spellcheck="false"><span class="field-hint">只填写运行服务时设置的变量名，请勿粘贴密钥。</span></div>' +
-      '<div class="field"><label>上下文窗口</label><input class="input" name="contextWindow" type="number" min="1" value="' + esc(model?.contextWindow ?? '') + '" placeholder="留空 = ∞ / 未声明"></div>' +
+      '<div class="field"><label>上下文窗口</label><input class="input" name="contextWindow" type="number" min="1" value="' + esc(model?.contextWindow ?? '') + '" placeholder="留空 = 未声明"></div>' +
       '<div class="field"><label>最大输入 tokens</label><input class="input" name="maxInputTokens" type="number" min="1" value="' + esc(model?.maxInputTokens ?? '') + '" placeholder="留空 = 未声明"></div>' +
-      '<div class="field"><label>最大输出 tokens</label><input class="input" name="maxOutputTokens" type="number" min="1" value="' + esc(model?.maxOutputTokens ?? '') + '" placeholder="留空 = ∞ / 未声明"></div>' +
+      '<div class="field"><label>最大输出 tokens</label><input class="input" name="maxOutputTokens" type="number" min="1" value="' + esc(model?.maxOutputTokens ?? '') + '" placeholder="留空 = 未声明"></div>' +
       '<div class="field span-2"><label>输入模态</label><input class="input" name="input" value="' + esc(inputValue) + '" placeholder="text, image, audio"><span class="field-hint">逗号分隔；仅作为 /v1/models 发现元数据，不做请求转换。</span></div>' +
       '<div class="span-2" data-model-reasoning>' + renderReasoningEditor(model) + '</div>' +
-      renderModelCatalog(group, model) +
+      modelPricingFields(model?.pricing) +
       '<details class="field span-2"><summary class="field-hint">高级设置：协议默认参数</summary><textarea class="textarea" name="defaults" aria-label="协议默认参数 JSON" placeholder=\'{"responses":{"reasoning":{"effort":"high"}}}\'>' + esc(defaults) + '</textarea></details>' +
-      '<div class="field span-2"><div class="divider-labeled">模型级路由覆盖（可选）</div><div class="settings-stack">' + routeBlocks + '</div></div>' +
+      (group.type === 'merged' ? '<fieldset class="field span-2"><legend>模型绑定上游</legend>' + group.upstreams.map(u => '<label class="checkbox-row"><input type="checkbox" name="upstreamIds" value="' + esc(u.id) + '"' + (model?.upstreamIds?.includes(u.id) ? ' checked' : '') + '> ' + esc(u.name || u.id) + ' · ' + esc(u.baseURL) + '</label>').join('') + '<span class="field-hint">留空则使用共享池中所有匹配协议的上游。</span></fieldset>' : '<div class="field span-2"><div class="divider-labeled">模型级路由覆盖（可选）</div><div class="settings-stack">' + routeBlocks + '</div></div>') +
+      '</div></details>' +
       '<div class="form-error span-2" role="alert"></div>' +
       '<div class="form-actions span-2"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' ' + (isEdit ? '保存模型' : '添加模型') + '</button></div></form>',
-    onMount: modal => { const form = modal.querySelector('[data-form="model"]'); mountReasoningEditor(form); disposeCatalog = mountModelCatalog(form); },
+    onMount: modal => { const form = modal.querySelector('[data-form="model"]'); mountReasoningEditor(form); disposeCatalog = mountModelCatalog(form, group); },
     onClose: () => { disposeCatalog?.(); },
   });
 }
 
 function openBulkModelsModal(group) {
+  let dispose;
   openModal({
-    title: '批量导入模型', subtitle: '每行一个模型 ID；重复 ID 会自动跳过。', icon: 'upload',
+    title: '批量导入模型', subtitle: '从 Provider 选择模型与协议，自动导入能力；重复 ID 自动跳过。', size: 'wide', icon: 'upload',
     body: '<form class="form-grid" data-form="bulk-models" data-group="' + esc(group.id) + '">' +
-      '<div class="field"><label>模型 ID</label><textarea class="textarea import-area" name="models" style="min-height:200px" required placeholder="model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">也支持逗号分隔。导入后可以逐个编辑上下文与输入模态。</span></div>' +
+      renderModelCatalog(group, {id:''}) + '<div data-bulk-catalog></div>' +
+      '<details class="field"><summary>手动填写与统一能力覆盖</summary><div class="field"><label>模型 ID</label><textarea class="textarea import-area" name="models" style="min-height:200px" required placeholder="model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">也支持逗号分隔。目录模型会保留自动获取的能力。</span></div>' +
       '<div class="form-grid two"><div class="field"><label>统一上下文窗口（可选）</label><input class="input" name="contextWindow" type="number" min="1" placeholder="不设置"></div><div class="field"><label>统一最大输出（可选）</label><input class="input" name="maxOutputTokens" type="number" min="1" placeholder="不设置"></div></div>' +
+      '</details>' +
       '<div class="form-error" role="alert"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('upload') + ' 导入模型</button></div></form>',
+    onMount: modal => { dispose = mountBulkCatalog(modal.querySelector('form'), group); },
+    onClose: () => dispose?.(),
   });
 }
 
-function groupSelectOptions(selected) {
-  return (app.data?.groups || []).map(function (group) { return '<option value="' + esc(group.id) + '" ' + (group.id === selected ? 'selected' : '') + '>' + esc(group.name) + ' · ' + esc(group.id) + '</option>'; }).join('');
+function groupSelectOptions(selected, groups = app.data?.groups || []) {
+  return groups.map(function (group) { return '<option value="' + esc(group.id) + '" ' + (group.id === selected ? 'selected' : '') + '>' + esc(group.name) + ' · ' + esc(group.id) + '</option>'; }).join('');
 }
 
 function openVirtualKeyModal(groupId) {
-  const group = groupId ? findGroup(groupId) : null;
+  const groups = (app.data?.groups || []).filter(canCreateVirtualKey);
   openModal({
-    title: '新建虚拟 API Key', subtitle: '虚拟 Key 只会命中一个分组，并替换为该分组的上游 Key。', icon: 'key',
+    title: '新建虚拟 API Key', subtitle: '客户端使用此 Key 访问所选分组，转发时使用上游凭证。', icon: 'key',
     body: '<form class="form-grid" data-form="virtual-key">' +
-      '<div class="field"><label>归属分组</label><select class="select" name="group">' + groupSelectOptions(groupId || app.data?.groups?.[0]?.id) + '</select></div>' +
-      '<div class="field"><label>标签</label><input class="input" name="label" maxlength="80" placeholder="例如：Claude Code 客户端"></div>' +
-      '<div class="field"><label>自定义 Key（可选）</label><input class="input" name="key" autocomplete="off" placeholder="留空自动生成 mr-..."><span class="field-hint">自定义 Key 至少 8 个字符，不能包含空白字符。' + (group && !group.upstreamKey ? ' 该分组未配置上游 Key，保存时可能失败。' : '') + '</span></div>' +
+      '<div class="field"><label for="access-key-group">归属分组</label><select class="select" id="access-key-group" name="group">' + groupSelectOptions(groupId, groups) + '</select></div>' +
+      '<div class="field"><label for="access-key-label">标签</label><input class="input" id="access-key-label" name="label" maxlength="80" placeholder="例如：Claude Code 客户端"></div>' +
+      '<div class="field"><label for="access-key-value">自定义 Key（可选）</label><input class="input" id="access-key-value" name="key" autocomplete="off" placeholder="留空自动生成 mr-..."><span class="field-hint">留空生成随机 Key；自定义值请使用连续字符。</span></div>' +
       keyExpiryField() +
-      keyTokenLimitFields() +
+      '<details class="field"><summary>用量与费用上限（可选）</summary>' + keyTokenLimitFields() + keyBillingLimitFields() + '</details>' +
       '<div class="form-error" role="alert"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('plus') + ' 创建 Key</button></div></form>',
   });
 }
 
 function openApiKeyModal(groupId) {
+  const group = findGroup(groupId) || app.data?.groups?.[0];
   openModal({
-    title: '添加直通 API Key', subtitle: '兼容旧客户端：请求中的真实 Key 会原样转发给上游。', icon: 'shield',
+    title: '添加直通 API Key', subtitle: '使用现有凭证接入所选分组。', icon: 'shield',
     body: '<form class="form-grid" data-form="api-key">' +
-      '<div class="field"><label>归属分组</label><select class="select" name="group">' + groupSelectOptions(groupId || app.data?.groups?.[0]?.id) + '</select></div>' +
-      '<div class="field"><label>标签</label><input class="input" name="label" maxlength="80" placeholder="例如：旧版 OpenAI SDK"></div>' +
-      '<div class="field"><label>真实上游 Key <span class="req">*</span></label><input class="input" name="key" type="password" autocomplete="off" required placeholder="sk-..."><span class="field-hint">保存后只显示尾号；不会通过管理 API 回显完整值。</span></div>' +
+      '<div class="field"><label for="access-key-group">归属分组</label><select class="select" id="access-key-group" name="group">' + groupSelectOptions(groupId || app.data?.groups?.[0]?.id) + '</select></div>' +
+      '<div class="field"><label for="access-key-label">标签</label><input class="input" id="access-key-label" name="label" maxlength="80" placeholder="例如：旧版 OpenAI SDK"></div>' +
+      '<div class="field"><label for="access-key-value">客户端访问 Key <span class="req">*</span></label><input class="input" id="access-key-value" name="key" aria-describedby="direct-key-hint" type="password" autocomplete="off" required><span class="field-hint" id="direct-key-hint" data-direct-key-hint>' + directKeyHint(group) + '</span></div>' +
       '<div class="form-error" role="alert"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('plus') + ' 添加</button></div></form>',
+    onMount(modal) {
+      const select = modal.querySelector('[name="group"]');
+      const hint = modal.querySelector('[data-direct-key-hint]');
+      select.addEventListener('change', () => { hint.textContent = directKeyHint(findGroup(select.value)); });
+    },
   });
 }
 
+function openKeyUsageModal(key, groupId) {
+  if (!app.authenticated) return;
+  const session = app.csrf;
+  openModal({
+    title: 'Key 用量与费用', subtitle: groupId + ' · ' + (key.label || key.masked || key.id), icon: 'activity',
+    body: '<section data-key-usage role="status">正在加载用量…</section>',
+    async onMount(modal) {
+      const panel = modal.querySelector('[data-key-usage]');
+      const current = () => panel.isConnected && app.authenticated && session === app.csrf;
+      try {
+        const result = await api('/api/token-usage?group=' + encodeURIComponent(groupId) + '&keyId=' + encodeURIComponent(key.id));
+        if (!current()) return;
+        const u = result.usage;
+        if (!u?.today || !u.total || (u.billing !== undefined && !validBilling(u.billing))) throw new Error('用量数据无效');
+        if (!u.billing) {
+          panel.innerHTML = '<div class="token-usage-grid">' + tokenUsageCards(u) + '</div><p class="token-usage-note">服务端未返回已结算费用，请更新并重启 Modgaze 服务。</p>';
+          return;
+        }
+        const caps = ['USD', 'CNY'].map(currency => {
+          const cap = result.billingLimits?.[currency] ?? 0;
+          return currency + ' ' + (cap === 0 ? '不限' : billingAmount(cap));
+        }).join(' · ');
+        panel.innerHTML = '<div class="token-usage-grid">' + tokenUsageCards(u) + billingCards(u.billing) + '</div><p class="token-usage-note">' + esc(u.day) + ' · ' + esc(u.timeZone) + ' · 累计金额上限：' + caps + '。上限按已结算费用检查，未计价用量和在途请求不代表上游实际费用。</p>';
+      } catch {
+        if (current()) panel.textContent = '暂时无法加载此 Key 的用量与费用，请重新打开以重试。';
+      }
+    },
+  });
+}
 function openKeyLabelModal(key, source, groupId) {
   const isVirtual = source === 'virtual';
-  const expiryField = isVirtual ? keyExpiryField(key) + keyTokenLimitFields(key.tokenLimits) : '';
+  const expiryField = isVirtual ? keyExpiryField(key) + keyTokenLimitFields(key.tokenLimits) + keyBillingLimitFields(key.billingLimits) : '';
   openModal({
     title: isVirtual ? '编辑密钥' : '重命名密钥', subtitle: '标签只用于本地识别，不影响鉴权。', icon: 'edit', size: 'narrow',
-    body: '<form class="form-grid" data-form="key-label" data-group="' + esc(groupId) + '" data-source="' + esc(source) + '" data-key-id="' + esc(key.id) + '"><div class="field"><label>标签</label><input class="input" name="label" value="' + esc(key.label || '') + '" maxlength="80" autofocus></div>' + expiryField + '<div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 保存</button></div></form>',
+    body: '<form class="form-grid" data-form="key-label" data-billing-currencies="' + ['USD', 'CNY'].filter(c => key.billingLimits?.[c] > 0).join(',') + '" data-group="' + esc(groupId) + '" data-source="' + esc(source) + '" data-key-id="' + esc(key.id) + '"><div class="field"><label>标签</label><input class="input" name="label" value="' + esc(key.label || '') + '" maxlength="80" autofocus></div>' + expiryField + '<div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 保存</button></div></form>',
   });
 }
 
 function openCloneModal(group) {
   openModal({
     title: '克隆分组', subtitle: '复制路由与模型，重新生成虚拟 Key；不会复制直通 Key。', icon: 'copy', size: 'narrow',
-    body: '<form class="form-grid" data-form="clone-group" data-group="' + esc(group.id) + '"><div class="field"><label>新分组 ID</label><input class="input" name="id" value="' + esc(group.id + '-copy') + '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"></div><div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc((group.name || group.id) + ' 副本') + '"></div>' + keyExpiryField() + keyTokenLimitFields() + '<div class="info-box">' + icon('key') + '<span>克隆会复用上游 Key 与模型，并为新分组生成新的虚拟 Key，避免和原分组冲突。</span></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('copy') + ' 克隆</button></div></form>',
+    body: '<form class="form-grid" data-form="clone-group" data-group="' + esc(group.id) + '"><div class="field"><label>新分组 ID</label><input class="input" name="id" value="' + esc(group.id + '-copy') + '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"></div><div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc((group.name || group.id) + ' 副本') + '"></div>' + (group.type !== 'merged' ? '<label class="field span-2">克隆使用的上游 Key（可选）<input class="input" name="cloneUpstreamKey" type="password" autocomplete="off"><span class="field-hint">仅有直通 Key 的源分组，请在这里填写上游凭证；新分组将生成独立的虚拟 Key。</span></label>' : '') + keyExpiryField() + keyTokenLimitFields() + keyBillingLimitFields() + '<div class="info-box">' + icon('key') + '<span>克隆会复用上游 Key 与模型，并为新分组生成新的虚拟 Key，避免和原分组冲突。</span></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('copy') + ' 克隆</button></div></form>',
   });
 }
 
@@ -282,4 +339,5 @@ function openSecretModal(key, options) {
   app.modalSecret = key;
 }
 
-export { openCommandPalette, renderCommandList, focusCommand, nextGroupId, openCreateGroupModal, openEditGroupModal, openRouteModal, openModelModal, openBulkModelsModal, groupSelectOptions, openVirtualKeyModal, openApiKeyModal, openKeyLabelModal, openCloneModal, openBackupModal, openSecretModal, passwordPrompt };
+export { openCommandPalette, renderCommandList, focusCommand, nextGroupId, openCreateGroupModal, openEditGroupModal, openRouteModal, openModelModal, openBulkModelsModal, groupSelectOptions, openKeyUsageModal, openVirtualKeyModal, openApiKeyModal, openKeyLabelModal, openCloneModal, openBackupModal, openSecretModal, passwordPrompt };
+import {poolEditor, mountPool} from './merged-editor.js';

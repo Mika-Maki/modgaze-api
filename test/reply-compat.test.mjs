@@ -28,6 +28,26 @@ test('missing keys and tampering fail with a safe 502, and a streaming failure h
   const stream=await call('chat',': keepalive\n\ndata: '+JSON.stringify({encrypted_reply:bad})+'\n\ndata: [DONE]\n\n','text/event-stream',true);const body=await stream.text();assert.match(body, /"error"/);assert.doesNotMatch(body,/gAAAAA/);
 });
 test('text and duplicated nonstandard SSE snapshots produce one protocol text delta and a terminal event',async t=>{useKey(t);const call=await fixture(t);for(const protocol of ['chat','responses']){for(const packed of [false,true]){const frame='data: '+JSON.stringify({reply:seal('answer')})+'\r\n\r\n';const res=await call(protocol,packed?frame+frame+'data: [DONE]\r\n\r\n':'answer',packed?'text/event-stream':'text/plain',true);const wire=await res.text(), ev=events(wire);assert.match(res.headers.get('content-type'),/event-stream/);assert.equal(protocol==='chat'?ev.filter(e=>e.choices[0].delta.content==='answer').length:ev.filter(e=>e.type==='response.output_text.delta'&&e.delta==='answer').length,1);assert.ok(protocol==='chat'?wire.endsWith('data: [DONE]\n\n'):ev.at(-1).type==='response.completed');}}});
+test('held Chat deltas retain frame metadata on a false prefix and an authenticated token',async t=>{
+  useKey(t);const call=await fixture(t), done='data: [DONE]\n\n';
+  for(const encrypted of [false,true]){
+    const value=encrypted?seal('restored'):'good', cut=encrypted?24:1;
+    const chunk=(content,extra,choice={})=>({choices:[{index:0,delta:{content},finish_reason:null,...choice}],...extra});
+    const frames=[chunk(value.slice(0,cut),{id:'a'}),
+      {id:'b',choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:'{}'}}]},finish_reason:null}]},
+      chunk(value.slice(cut),{id:'c',usage:{total_tokens:12}},{finish_reason:'length',logprobs:{content:[]}}),
+      {id:'d',choices:[],usage:{total_tokens:13}}];
+    const input=frames.map((o,i)=>'id: '+i+'\ndata: '+JSON.stringify(o)+'\n\n').join('')+done;
+    const wire=await(await call('chat',input,'text/event-stream',true)).text();
+    const all=events(wire),contents=all.flatMap(o=>o.choices.map(c=>c.delta.content??''));
+    assert.equal(contents.join(''),encrypted?'restored':'good');
+    assert.ok(wire.endsWith(done));
+    assert.deepEqual(wire.match(/^id: \d+$/gm),['id: 0','id: 1','id: 2','id: 3']);
+    const metadata=o=>({...o,choices:o.choices.map(c=>{const {content,...delta}=c.delta;return {...c,delta};})});
+    assert.deepEqual(all.map(metadata),frames.map(metadata));
+    if(encrypted){assert.ok(!wire.includes(value.slice(0,cut)));assert.ok(!wire.includes(value.slice(cut)));}
+  }
+});
 test('Fernet split over native and wrapper delta events is authenticated before emitting text',async t=>{useKey(t); const call=await fixture(t); const value=seal('restored'), fragments=[value.slice(0,1),value.slice(1,9),value.slice(9,104),value.slice(104)].filter(Boolean);
  for(const mode of ['chat','responses','wrapped']){const input=fragments.map(s=>mode==='chat'?{choices:[{index:0,delta:{content:s},finish_reason:null}]}:mode==='responses'?{type:'response.output_text.delta',item_id:'msg_x',output_index:0,content_index:0,delta:s}:{type:'reply.delta',encrypted_reply:s}); const wire=input.map(o=>'data: '+JSON.stringify(o)+'\n\n').join('')+'data: [DONE]\n\n'; const protocol=mode==='chat'?'chat':'responses';const body=await(await call(protocol,wire,'text/event-stream',true)).text();assert.doesNotMatch(body,/gAAAAA/);assert.ok(!body.includes(value.slice(10,60)));const all=events(body);const text=all.map(o=>protocol==='chat'?o.choices[0]?.delta?.content ?? '':o.type==='response.output_text.delta'?o.delta:'').join('');assert.equal(text,'restored');}
 });

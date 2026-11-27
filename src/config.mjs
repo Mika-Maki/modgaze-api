@@ -3,6 +3,8 @@ import { constants } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { compileConfig } from './router.mjs';
+import { validateListenerConfig } from './listener-config.mjs';
+import { loadTLS } from './tls.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isEnvRef = value => isObject(value) && typeof value.env === 'string' && !Object.hasOwn(value, '__proto__');
@@ -46,6 +48,9 @@ export function resolveConfigSecrets(raw) {
     if (Array.isArray(group.apiKeys)) group.apiKeys = group.apiKeys.map(resolveSecretValue);
     if (Array.isArray(group.virtualApiKeys)) group.virtualApiKeys = group.virtualApiKeys.map(resolveSecretValue);
     if (group.upstreamApiKey !== undefined) group.upstreamApiKey = resolveSecretValue(group.upstreamApiKey);
+    for (const upstream of group.upstreams ?? []) {
+      if (Array.isArray(upstream?.apiKeys)) upstream.apiKeys = upstream.apiKeys.map(resolveSecretValue);
+    }
     for (const route of Object.values(group.routes ?? {})) {
       if (route && route.upstreamApiKey !== undefined) route.upstreamApiKey = resolveSecretValue(route.upstreamApiKey);
     }
@@ -64,6 +69,16 @@ export function validateConfig(raw) {
   return { resolved, compiled, summary: configSummary(compiled) };
 }
 
+// Unlike hot routing compilation, a persisted configuration must also be
+// startable. Resolve certificates relative to this exact configuration path.
+export async function validateStartupConfig(raw, configPath, options = {}) {
+  const validated = validateConfig(raw);
+  const listeners = validateListenerConfig(raw, options);
+  const tls = await loadTLS(raw.https, configPath);
+  const adminTLS = options.adminEnabled === false ? null : await loadTLS(raw.adminHttps, configPath);
+  return { ...validated, ...listeners, tls, adminTLS };
+}
+
 export function configSummary(compiled) {
   const active = compiled.groups.filter(group => group.enabled !== false);
   return {
@@ -74,6 +89,7 @@ export function configSummary(compiled) {
     apiKeys: compiled.groups.reduce((total, group) => total + group.apiKeys.length, 0),
     protocols: [...new Set(compiled.groups.flatMap(group => [
       ...Object.keys(group.routes ?? {}),
+      ...(group.upstreams ?? []).filter(upstream => upstream.enabled !== false).map(upstream => upstream.protocol),
       ...group.models.flatMap(model => Object.keys(model.routes ?? {})),
     ]))].sort(),
     host: compiled.host,

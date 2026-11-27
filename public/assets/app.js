@@ -83,7 +83,9 @@ function handleKeydown(event) {
 
 function handleHashChange() {
   app.route = parseRoute();
-  if (app.authenticated && app.data) render();
+  if (!app.authenticated || !app.data) return;
+  if (app.modal) closeModal();
+  render({ focus: true });
 }
 
 async function init() {

@@ -13,13 +13,8 @@ config/tls/
 *.log
 run/
 
-# Cloudflare: publish only reviewed scripts and the sanitized host template.
-/cf/*
-!/cf/tunnel.sh
-!/cf/quick.sh
-!/cf/tunnel.host
-/cf/*.private
-/cf/*.local
+# Local-only Cloudflare deployment files and credentials
+/cf/
 
 # Local diagnostic artifacts and host overrides
 /audit-*/
@@ -42,4 +37,9 @@ run/
 # Tooling / OS
 node_modules/
 coverage/
+.playwright-cli/
+/output/
 .DS_Store
+
+# Local-only design handoff notes
+/DESIGN.md

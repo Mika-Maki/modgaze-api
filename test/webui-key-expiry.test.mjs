@@ -216,3 +216,102 @@ test('invalid local dates and browser-invalid input show form errors without API
     assert.equal(h.closes, 0);
   });
 });
+
+function groupFixture(id, overrides) {
+  return {
+    id, name: id, type: 'standard', enabled: true, protocols: ['chat'],
+    routes: { chat: { key: null } }, models: [{ id: 'demo', routes: {} }],
+    virtualKeys: [], apiKeys: [], ...overrides,
+  };
+}
+
+test('group shortcut opens the key form its upstream configuration can use', async () => {
+  const core = await coreModule();
+  const { renderGroupCard } = await browserModule('views/groups.js', core);
+  const upstreamKey = { masked: 'up…test' };
+  const routes = { chat: { key: upstreamKey } };
+  const cases = [
+    ['passthrough', {}, 'new-api-key'],
+    ['group-key', { upstreamKey }, 'new-virtual-key'],
+    ['keyed-routes', { routes }, 'new-virtual-key'],
+    ['mixed-routes', { routes: { ...routes, responses: { key: null } } }, 'new-api-key'],
+    ['model-override', { routes, models: [{ id: 'm', routes: { chat: { key: null } } }] }, 'new-api-key'],
+    ['keyed-model-only', { routes: {}, models: [{ id: 'm', routes }] }, 'new-virtual-key'],
+    ['shared-pool', { type: 'merged', routes: {}, upstreams: [{ apiKeys: [upstreamKey] }] }, 'new-virtual-key'],
+  ];
+  for (const [id, overrides, action] of cases) {
+    const html = renderGroupCard(groupFixture(id, overrides));
+    const shortcuts = [...html.matchAll(/<button\b[^>]*>/g)].map(match => match[0])
+      .filter(tag => ['new-api-key', 'new-virtual-key'].includes(attribute(tag, 'data-action')));
+    assert.equal(shortcuts.length, 1, id);
+    assert.equal(attribute(shortcuts[0], 'data-action'), action, id);
+    assert.equal(attribute(shortcuts[0], 'data-group'), id);
+  }
+});
+
+test('keys page offers a usable action for the first group and for groups without local keys', async () => {
+  const core = await coreModule();
+  const keys = await browserModule('views/keys.js', core);
+  core.app.data = { groups: [] };
+  const blank = keys.renderKeysPage();
+  assert.match(blank, /data-action="new-group"/);
+  assert.doesNotMatch(blank, /data-action="new-(?:virtual|api)-key"/);
+  core.app.data.groups.push(groupFixture('empty-passthrough'));
+  const populated = keys.renderKeysPage();
+  assert.match(populated, /data-key-group\b/);
+  assert.ok([...populated.matchAll(/<button\b[^>]*>/g)].some(([tag]) =>
+    attribute(tag, 'data-group') === 'empty-passthrough' && attribute(tag, 'data-action') === 'new-api-key'));
+});
+
+test('key search finds an empty group by name and restores it when the query clears', async () => {
+  const core = await coreModule();
+  function block(search, rows = []) {
+    const node = { dataset: { search }, hidden: false, querySelectorAll: () => rows };
+    node.classList = { toggle(name, active) { if (name === 'hidden') node.hidden = active; } };
+    return node;
+  }
+  const row = block('east moon suffix-1234');
+  const groups = [block('west copper lake'), block('east moon', [row])];
+  const empty = block('');
+  core.app.data = { groups: [groupFixture('west', { name: 'Copper Lake' }), groupFixture('east', { name: 'Moon' })] };
+  const keys = await browserModule('views/keys.js', {
+    ...core, $: selector => selector === '#keys-empty-filter' ? empty : null,
+    $$: selector => selector === '[data-key-group]' ? groups : [],
+  });
+  for (const [query, expected] of [
+    [' Copper ', [false, true, true, true]],
+    ['1234', [true, false, false, true]],
+    ['unmatched', [true, true, true, false]],
+    ['', [false, false, false, true]],
+  ]) {
+    core.app.keySearch = query;
+    keys.filterKeys();
+    assert.deepEqual([groups[0].hidden, groups[1].hidden, row.hidden, empty.hidden], expected, query);
+  }
+});
+
+test('an expired virtual key immediately leaves the enabled group waiting for a replacement', async () => {
+  const core = await coreModule();
+  const { renderGroupCard } = await browserModule('views/groups.js', core);
+  const group = groupFixture('expired', {
+    upstreamKey: { masked: 'up…test' }, virtualKeys: [{ expiresAt: '2000-01-01T00:00:00Z' }],
+  });
+  const card = renderGroupCard(group);
+  assert.match(card, /启用 · 无凭证/);
+  assert.match(card, /data-action="new-virtual-key"/);
+  group.virtualKeys.push({ expiresAt: null });
+  assert.doesNotMatch(renderGroupCard(group), /无凭证/);
+});
+
+test('virtual key creation only lists eligible groups, and direct key creation retains both', async () => {
+  const h = await harness();
+  h.core.app.data = { groups: [
+    groupFixture('passthrough'), groupFixture('with-upstream', { upstreamKey: { masked: 'up…test' } }),
+  ] };
+  h.dialogs.openVirtualKeyModal('with-upstream');
+  assert.match(h.modal.body, /<option value="with-upstream" selected/);
+  assert.doesNotMatch(h.modal.body, /<option value="passthrough"/);
+  h.dialogs.openApiKeyModal('passthrough');
+  assert.match(h.modal.body, /<option value="passthrough" selected/);
+  assert.match(h.modal.body, /<option value="with-upstream"/);
+});

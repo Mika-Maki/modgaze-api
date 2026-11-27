@@ -107,6 +107,11 @@ test('create/edit dialogs and group detail use the same zero-safe group limits',
   const detail = await browserModule('views/group-detail.js', core);
   const group = { id: 'demo', name: 'Demo', routes: {}, protocols: ['chat'], virtualKeys: [], apiKeys: [], models: [] };
   const html = detail.groupOverviewTab(group, { requests: 0, errors: 0 });
+  const merged = detail.groupOverviewTab({...group,type:'merged',upstreams:[]}, {requests:20,errors:3});
+  assert.match(merged,/data-form="group-note"/);
+  assert.match(merged,/分组脉冲/);
+  assert.match(merged,/15.0%/);
+  assert.match(merged,/共享上游池/);
   assert.match(html, /当前并发：<b>无上限<\/b>；RPM：<b>无上限<\/b>/);
   assert.match(html, /data-form="group-limits"/);
   assert.equal(inputValue(html, 'rateMaxConcurrent'), '0');

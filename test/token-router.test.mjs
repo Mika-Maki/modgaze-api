@@ -176,7 +176,7 @@ test('compile rejects invalid token limits and stable usage identities', async t
 
 test('actual server drains on SIGTERM and enforces persisted quota after process restart', { timeout: 20000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'modgaze-token-process-'));
-  await cp(resolve('src'), join(directory, 'src'), { recursive: true });
+  await cp(resolve('src'), join(directory, 'src'), { recursive: true }); await cp(resolve('scripts/private-files.mjs'),join(directory,'scripts/private-files.mjs'));
   await writeFile(join(directory, 'package.json'), JSON.stringify({ type: 'module', version: 'test' }));
   const upstream = http.createServer((req, res) => { req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"usage":{"prompt_tokens":2,"completion_tokens":1}}'); });
   await new Promise(done => upstream.listen(0, '127.0.0.1', done));

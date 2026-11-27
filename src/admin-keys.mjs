@@ -3,6 +3,7 @@ import { hashKey, httpError, normalizeSecret, recordKeyMeta } from './admin-stor
 import { PROTOCOLS } from './router.mjs';
 import { normalizeNewMRExpiresAt } from './key-expiry.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
+import { normalizeBillingLimits } from './billing.mjs';
 
 export function assertProtocol(protocol) {
   if (!PROTOCOLS.includes(protocol)) throw httpError(400, '未知协议：' + protocol);
@@ -13,7 +14,19 @@ export function modelFrom(value) {
   return typeof value === 'string' ? { id: value } : value;
 }
 
-export function addAccessKey(group, field, value, label, expiresAt, tokenLimits) {
+// PATCH merges currencies independently; null removes all caps, omission preserves them.
+export function setBillingLimits(meta, changes) {
+  if (changes === undefined) return;
+  if (changes === null) { delete meta.billingLimits; return; }
+  try {
+    const validated = normalizeBillingLimits(changes);
+    const limits = normalizeBillingLimits(meta.billingLimits);
+    for (const currency of Object.keys(changes)) limits[currency] = validated[currency];
+    meta.billingLimits = limits;
+  } catch (error) { throw httpError(400, error.message); }
+}
+
+export function addAccessKey(group, field, value, label, expiresAt, tokenLimits, billingLimits) {
   const normalized = normalizeSecret(value, '访问密钥');
   if (!normalized) throw httpError(400, '访问密钥不能为空');
   if (field !== 'virtualApiKeys' && expiresAt !== undefined) throw httpError(400, 'MR Expires at 仅适用于 MR 虚拟 Key');
@@ -24,13 +37,17 @@ export function addAccessKey(group, field, value, label, expiresAt, tokenLimits)
   const resolved = typeof normalized === 'string' ? normalized : process.env[normalized.env];
   if (resolved) {
     recordKeyMeta(group, field, resolved, label);
-    if (field === 'virtualApiKeys') Object.assign(group.virtualKeyMeta[hashKey(resolved)], { expiresAt: deadline, tokenLimits: limits });
+    if (field === 'virtualApiKeys') {
+      const meta = group.virtualKeyMeta[hashKey(resolved)];
+      Object.assign(meta, { expiresAt: deadline, tokenLimits: limits });
+      setBillingLimits(meta, billingLimits);
+    }
   }
 }
 
-export function addGeneratedVirtualKey(group, label = '默认密钥', expiresAt, tokenLimits) {
+export function addGeneratedVirtualKey(group, label = '默认密钥', expiresAt, tokenLimits, billingLimits) {
   const key = 'mr-' + randomBytes(32).toString('hex');
-  addAccessKey(group, 'virtualApiKeys', key, label, expiresAt, tokenLimits);
+  addAccessKey(group, 'virtualApiKeys', key, label, expiresAt, tokenLimits, billingLimits);
   return key;
 }
 

@@ -1,13 +1,14 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readRawConfig, validateConfig } from './config.mjs';
+import { readRawConfig, validateStartupConfig } from './config.mjs';
 import { createRouter } from './router.mjs';
 import { createMetrics } from './metrics.mjs';
 import { createAdmin } from './admin.mjs';
-import { loadTLS, createTLSListener } from './tls.mjs';
+import { createTLSListener } from './tls.mjs';
 import { ConfigStore } from './admin-store.mjs';
 import { createMRExpiryCleaner } from './key-expiry-cleaner.mjs';
 import { createTokenUsageStore } from './token-usage.mjs';
+import { openResponseLedger } from './response-ledger.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runDir = resolve(root, 'run');
@@ -28,32 +29,23 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-function resolveAdminPort(raw) {
-  const adminPortEnv = process.env.MODGAZE_ADMIN_PORT ?? process.env.MODELROUTER_ADMIN_PORT;
-  const candidate = adminPortArg ?? (adminPortEnv ? Number(adminPortEnv) : undefined) ?? raw.adminPort ?? 8788;
-  if (!Number.isSafeInteger(candidate) || candidate < 1 || candidate > 65535) throw new Error('Invalid admin port');
-  return candidate;
-}
-
 try {
   const path = resolve(configPath);
   const raw = await readRawConfig(path);
-  const { resolved, compiled } = validateConfig(raw);
-  const adminPort = adminEnabled ? resolveAdminPort(raw) : null;
-  const adminHost = raw.adminHost ?? '127.0.0.1';
-  if (typeof adminHost !== 'string' || !adminHost.trim() || adminHost.length > 255) throw new Error('Invalid admin host');
-  const tls = await loadTLS(raw.https, path);
-  const adminTLS = adminEnabled ? await loadTLS(raw.adminHttps, path) : null;
-  const ports = [compiled.port, adminPort, tls?.port, adminTLS?.port].filter(p => p !== null && p !== undefined && p !== 0);
-  if (new Set(ports).size !== ports.length) throw new Error('Listener port conflict');
+  // Preserve command-line/environment precedence during later admin saves.
+  // An absent override must keep following the candidate configuration.
+  const adminPortEnv = process.env.MODGAZE_ADMIN_PORT ?? process.env.MODELROUTER_ADMIN_PORT;
+  const startupOptions = { adminEnabled, adminPort: adminPortArg ?? (adminPortEnv ? Number(adminPortEnv) : undefined) };
+  const { resolved, compiled, adminPort, adminHost, tls, adminTLS } = await validateStartupConfig(raw, path, startupOptions);
   if (check) {
     console.log(JSON.stringify({ valid: true, groups: compiled.groups.length, models: compiled.groups.reduce((n, g) => n + g.models.length, 0), adminPort: adminEnabled ? adminPort : null, httpsPort: tls?.port ?? null, adminHttpsPort: adminTLS?.port ?? null }));
   } else {
     const metrics = createMetrics();
+    const responseScope = await openResponseLedger({ directory: resolve(runDir, 'response-scope') });
     const tokenUsageStore = createTokenUsageStore({ directory: resolve(runDir, 'token-usage') });
     let currentCompiled = compiled;
     const logger = record => { if (currentCompiled.accessLog === true) console.log(JSON.stringify(record)); };
-    const server = createRouter(resolved, { logger, tokenUsageStore, onRequest: metrics.record, onAudit: entry => console.log(JSON.stringify({ event: 'audit', ...entry })) });
+    const server = createRouter(resolved, { logger, responseScope, tokenUsageStore, onRequest: metrics.record, onAudit: entry => console.log(JSON.stringify({ event: 'audit', ...entry })) });
     const secureServer = tls ? createTLSListener(server, tls) : null;
     async function reload(next) {
       const result = server.reload(next);
@@ -63,6 +55,7 @@ try {
     }
 
     const store = new ConfigStore({ configPath: path, backupDir: resolve(runDir, 'backups'), reload });
+    store.startupOptions = startupOptions;
     const expiryCleaner = createMRExpiryCleaner(store, {
       onRemoved: removed => console.log(JSON.stringify({ event: 'mr_keys_expired', count: removed.length, groups: [...new Set(removed.map(entry => entry.group))] })),
       onError: () => console.error(JSON.stringify({ event: 'mr_expiry_cleanup_error' })),
@@ -77,8 +70,12 @@ try {
       if (finishingShutdown) return;
       finishingShutdown = true;
       clearTimeout(shutdownTimer);
-      try { await tokenUsageStore.close(); process.exit(0); }
-      catch { console.error(JSON.stringify({ event: 'token_usage_shutdown_error' })); process.exit(1); }
+      try {
+        const closed = await Promise.allSettled([responseScope.close(), tokenUsageStore.close()]);
+        if (closed.some(result => result.status === 'rejected')) throw new Error('Storage close failed');
+        process.exit(0);
+      }
+      catch { console.error(JSON.stringify({ event: 'storage_shutdown_error' })); process.exit(1); }
     }
     const shutdown = () => {
       if (stopping) return;

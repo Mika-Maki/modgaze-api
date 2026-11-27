@@ -6,9 +6,10 @@
   <meta name="color-scheme" content="dark">
   <meta name="robots" content="noindex, nofollow">
   <title>Modgaze · 控制中枢</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23e0a267'/%3E%3Cstop offset='1' stop-color='%236b1b1c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='%230a0305'/%3E%3Cpath d='M4 16c3.6-5.5 7.7-8 12-8s8.4 2.5 12 8c-3.6 5.5-7.7 8-12 8S7.6 21.5 4 16Z' fill='none' stroke='url(%23g)' stroke-width='1.8'/%3E%3Ccircle cx='16' cy='16' r='3.6' fill='%23e7b174'/%3E%3Ccircle cx='16' cy='16' r='1.6' fill='%230a0305'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23200e11'/%3E%3Cpath d='M3 16q13-17 26 0Q16 33 3 16Z' fill='none' stroke='%23c3a385' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='4' fill='none' stroke='%23eee5dd'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/styles.css">
   <link rel="stylesheet" href="/assets/abyss.css">
+  <link rel="stylesheet" href="/assets/instruments.css">
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true">
@@ -54,48 +55,17 @@
   </svg>
 
   <section id="auth-screen" class="auth-screen">
-    <div class="auth-atmosphere" aria-hidden="true">
-      <div class="auth-phosphor"></div>
-      <div class="auth-scan"></div>
-      <div class="auth-vignette"></div>
-      <div class="crt-lines"></div>
-    </div>
     <div class="auth-layout">
-      <div class="auth-brand">
-        <div class="brand-lockup"><span class="brand-orb"><svg class="icon"><use href="#i-logo"/></svg></span><span>MODGAZE</span></div>
-        <div class="auth-overline">ABYSSAL CONTROL PLANE · 01</div>
-        <div class="auth-scope" aria-hidden="true">
-          <svg class="auth-scope-svg" viewBox="0 0 1000 620" focusable="false">
-            <g class="scope-grid">
-              <line x1="500" y1="40" x2="500" y2="580"/>
-              <line x1="60" y1="308" x2="940" y2="308"/>
-              <circle cx="500" cy="308" r="232"/>
-            </g>
-            <g class="scope-eye">
-              <path class="scope-draw" pathLength="1" d="M 54 312 C 168 194 312 126 470 116 C 650 104 816 184 946 305"/>
-              <path class="scope-draw" pathLength="1" d="M 54 312 C 166 436 320 516 492 508 C 666 500 824 426 946 305"/>
-              <circle class="scope-draw scope-iris" pathLength="1" cx="500" cy="308" r="160"/>
-              <circle class="scope-draw scope-pupil" pathLength="1" cx="500" cy="308" r="58"/>
-              <path class="scope-cross" d="M 500 268 V 348 M 460 308 H 540"/>
-              <path class="scope-tick" d="M 54 312 h -16 M 946 305 h 16 M 500 96 v -16 M 500 520 v 16"/>
-            </g>
-          </svg>
-          <div class="auth-scope-readout">
-            <span><em>OPTIC LINK</em><b>STANDBY</b></span>
-            <span><em>PASSPHRASE</em><b>REQUIRED</b></span>
-          </div>
-        </div>
-        <h1>本地模型路由，<br><span class="gradient-text">只凝视一个入口。</span></h1>
-        <p class="auth-lead">分组、上游密钥、虚拟 Key、路由与模型，全部沉在同一个本地控制台里。客户端只拿到入口，真实凭证留在暗面。</p>
-        <dl class="auth-spec">
-          <div><dt>STORAGE</dt><dd>scrypt + 随机盐，从不落明文</dd></div>
-          <div><dt>ROUTING</dt><dd>保存即热重载，不断流</dd></div>
-          <div><dt>KEYS</dt><dd>虚拟 Key 隔离，上游凭证不出本机</dd></div>
-        </dl>
-        <div class="auth-footnote">MODGAZE · LOCAL ONLY · NO TELEMETRY</div>
-      </div>
       <div class="auth-card-wrap">
-        <div class="auth-card-frame" aria-hidden="true"></div>
+        <header class="auth-identity">
+          <svg class="auth-emblem icon" aria-hidden="true"><use href="#i-logo"/></svg>
+          <h1>MODGAZE</h1>
+          <p>本地模型控制台</p>
+          <svg class="auth-eye-rule" viewBox="0 0 360 44" fill="none" aria-hidden="true">
+            <path d="M0 22H126M234 22H360M134 22Q180 -10 226 22Q180 54 134 22Z"/>
+            <circle cx="180" cy="22" r="12"/><circle cx="180" cy="22" r="3"/>
+          </svg>
+        </header>
         <div id="auth-card" class="auth-card">
           <div id="boot-status" data-state="loading" role="status" aria-live="polite">
             <h2 id="boot-title" class="auth-title">正在连接控制台</h2>
@@ -113,30 +83,25 @@
   </section>
 
   <div id="app" class="app hidden">
-    <div class="app-atmosphere" aria-hidden="true">
-      <div class="atmosphere-glow"></div>
-      <div class="atmosphere-rings"></div>
-      <div class="atmosphere-grain"></div>
-      <div class="atmosphere-vignette"></div>
-    </div>
-
-    <header class="void-header">
-      <a class="brand void-brand" href="#/overview" data-nav="overview" aria-label="Modgaze 控制中枢">
-        <span class="brand-orb small"><svg class="icon"><use href="#i-logo"/></svg></span>
-        <span class="brand-text">MODGAZE<small>ABYSSAL CONTROL PLANE</small></span>
+    <header class="masthead">
+      <a class="mast-brand" href="#/overview" aria-label="Modgaze 控制中枢">
+        <svg aria-hidden="true" class="icon"><use href="#i-logo"/></svg><span>Modgaze</span>
       </a>
-      <div id="crumbs" class="crumbs void-crumbs"><span class="current">控制中枢</span></div>
-      <div class="void-actions">
-        <span id="live-pill" class="live-pill"><i></i><span>在线</span></span>
-        <span class="token-pill" title="本控制台不限制 Token 使用；模型上下文上限由各分组配置决定">TOKEN <b>∞</b></span>
-        <button class="icon-btn command-trigger" data-action="command" title="命令面板 (Ctrl/⌘ K)" aria-label="打开命令面板"><svg class="icon"><use href="#i-search"/></svg><kbd>⌘K</kbd></button>
-        <button class="icon-btn" data-action="refresh" title="刷新数据" aria-label="刷新"><svg class="icon"><use href="#i-refresh"/></svg></button>
-        <span class="void-version" data-app-version>v%APP_VERSION%</span>
-        <button class="icon-btn void-logout" data-action="logout" title="退出登录" aria-label="退出登录"><svg class="icon"><use href="#i-logout"/></svg></button>
+      <nav class="primary-nav" aria-label="主导航">
+        <a href="#/overview" data-nav="overview">中枢</a>
+        <a href="#/groups" data-nav="groups">分组</a>
+        <a href="#/keys" data-nav="keys">密钥</a>
+        <a href="#/system/general" data-nav="system">系统</a>
+      </nav>
+      <div id="crumbs" class="crumbs mast-crumbs"></div>
+      <div class="mast-actions">
+        <span id="live-pill" class="mast-status"><i></i><span>连接中</span></span>
+        <button class="mast-action" data-action="command" aria-label="打开命令面板" title="命令面板 (Ctrl/⌘ K)"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg></button>
+        <button class="mast-action" data-action="refresh" aria-label="刷新" title="刷新数据"><svg aria-hidden="true" class="icon"><use href="#i-refresh"/></svg></button>
+        <button class="mast-action" data-action="logout" aria-label="退出登录" title="退出登录"><svg aria-hidden="true" class="icon"><use href="#i-logout"/></svg></button>
       </div>
     </header>
-
-    <main id="view" class="view view--hub" aria-live="polite"></main>
+    <main id="view" tabindex="-1" class="view view--hub" aria-label="控制台内容"></main>
   </div>
 
   <div id="offline-banner" class="offline-banner hidden">

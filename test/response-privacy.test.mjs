@@ -22,6 +22,14 @@ test('split SSE frames remove both private event shapes without modifying UTF-8 
   assert.equal(await fragmented(responsePrivacyStream('text/event-stream', 65536),wire),expected);
 });
 
+test('instruction filtering preserves only public SSE end markers across byte splits', async () => {
+  const end = 'data: [DONE]\r\n\r\n';
+  const privateEnd = 'event: codex.rate_limits\r\n' + end;
+  const malformed = 'data: [DONE] extra\r\n\r\n';
+  const filter = responsePrivacyStream('text/event-stream', 65536, {length: -1});
+  assert.equal(await fragmented(filter, privateEnd + malformed + publicEvent + end), publicEvent + end);
+});
+
 test('public JSON values, duplicate members and numeric spelling survive metadata removal', () => {
   const source = '{"codex":{"response":{"metadata":{"secret":1},"public":2}},"plan_type":"account","id":9007199254740993,"id":1e+1,"output":[{"arguments":"{}","encrypted_content":"' + token + '","encrypted_function_args":"' + token + '"}],"extra":"a ' + token + ' z"}';
   const result = cleanResponseJSON(source);

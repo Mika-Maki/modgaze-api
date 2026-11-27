@@ -59,3 +59,43 @@ response=await patch(path+'/rotate',{},'POST');assert.equal(response.status,200)
 const newId=hashKey(rotated.key);response=await patch('virtual-keys/'+newId,{expiresAt:null});assert.equal(response.status,200);assert.equal((await response.json()).group.virtualKeys[0].expiresAt,null);
 const stored=JSON.parse(await readFile(configPath,'utf8'));assert.equal(stored.groups[0].virtualKeyMeta[newId].expiresAt,null);assert.equal(stored.groups[0].virtualKeyMeta[newId].label,'renamed');
 });
+
+test('empty enabled groups deny every credential and recover after reload without changing manual disable', async t => {
+  const config = makeConfig(); config.groups[0].apiKeys = []; config.groups[0].virtualApiKeys = [];
+  validateConfig(config);
+  const router = createRouter(config); t.after(() => stop(router)); const base = await listen(router);
+  for (const key of [undefined, MR, DIRECT]) assert.equal((await request(base, key)).status, 401);
+  config.groups[0].virtualApiKeys = [MR]; router.reload(config);
+  assert.equal((await request(base, MR)).status, 200);
+  config.groups[0].enabled = false; config.groups[0].virtualApiKeys = []; router.reload(config);
+  config.groups[0].virtualApiKeys = [MR]; router.reload(config);
+  assert.equal((await request(base, MR)).status, 401);
+});
+
+test('admin deletes last credential, adds replacement and clones direct-only group with supplied upstream key', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'key-lifecycle-'));
+  const configPath = join(dir, 'config.json'); const config = makeConfig();
+  config.groups[0].virtualApiKeys = []; delete config.groups[0].upstreamApiKey;
+  await writeFile(configPath, JSON.stringify(config), {mode: 0o600});
+  const router = createRouter(config); const api = await listen(router);
+  const admin = await createAdmin({configPath, runDir:join(dir,'run'), projectRoot:dir, adminPort:0, reload:next=>router.reload(next)});
+  const base = await listen(admin); t.after(async()=>{await stop(admin); await stop(router)});
+  const setup = await fetch(base+'/api/auth/setup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'synthetic-lifecycle-password'})});
+  const cookie = setup.headers.get('set-cookie').split(';')[0]; const csrf = (await setup.json()).csrfToken;
+  const send = (path, body, method='POST') => fetch(base+'/api/groups/expiry/'+path,{method,headers:{'content-type':'application/json',cookie,'x-csrf-token':csrf},...(body === undefined ? {} : {body:JSON.stringify(body)})});
+  const cloned = await send('clone',{id:'copy',upstreamApiKey:'synthetic-new-upstream'});
+  assert.equal(cloned.status,200); const clone = (await cloned.json()).group;
+  assert.equal(clone.apiKeys.length,0); assert.equal(clone.virtualKeys.length,1);
+  assert.equal((await request(api,clone.virtualKeys[0].value)).status,200);
+  assert.equal((await send('virtual-keys', {key:'short'})).status,400); // source has no upstream credential
+  assert.equal((await send('api-keys', {key:'short'})).status,200);
+  assert.equal((await send('api-keys', {key:'short'})).status,400);
+  assert.equal((await send('api-keys', {key:'contains space'})).status,400);
+  assert.equal((await send('api-keys/'+hashKey('short'),undefined,'DELETE')).status,200);
+  assert.equal((await send('api-keys/'+hashKey(DIRECT),undefined,'DELETE')).status,200);
+  assert.equal((await request(api,DIRECT)).status,401);
+  assert.equal((await request(api,undefined)).status,401);
+  assert.equal((await send('api-keys',{key:'synthetic-replacement'})).status,200);
+  assert.equal((await request(api,'synthetic-replacement')).status,200);
+  const raw = JSON.parse(await readFile(configPath,'utf8')); assert.notEqual(raw.groups[0].enabled,false);
+});

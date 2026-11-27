@@ -80,22 +80,22 @@ test('late usage reads cannot affect another route, a newer visit, or a new logi
 test('the shipped hub render starts a separate usage refresh on each entry', async () => {
   const h = await usageHarness();
   h.app.data = {};
-  const view = {}; let refreshes = 0;
-  const router = await browserModule('router.js', { ...h, document: { body: { dataset: {} } }, $: selector => selector === '#view' ? view : null, updateChrome() {}, renderHub: () => 'hub', mountHub() {}, applyKeyReveals() {}, filterGroups() {}, filterKeys() {}, updateLiveStats() {}, loadTokenUsage() { refreshes += 1; }, setTimeout() {} });
+  const view = { querySelector: () => null }; let refreshes = 0;
+  const router = await browserModule('router.js', { ...h, document: { body: { dataset: {} }, querySelector: () => null }, clearTimeout() {}, buildRemaining: () => 0, stopEye() {}, $: selector => selector === '#view' ? view : null, updateChrome() {}, renderHub: () => 'hub', mountHub() {}, applyKeyReveals() {}, filterGroups() {}, filterKeys() {}, updateLiveStats() {}, loadTokenUsage() { refreshes += 1; }, setTimeout() {} });
   router.render(); router.render();
   assert.equal(refreshes, 2);
   assert.equal(h.app.viewSequence, 3);
 });
 
-async function formHarness() {
+async function formHarness({ ignorePricing = false } = {}) {
   const core = await browserModule('core.js', { document: { querySelector() {}, querySelectorAll: () => [] } });
   core.app.data = { groups: [{ id: 'demo', name: 'Demo', models: [], virtualKeys: [] }] };
   let modal; const calls = [];
-  const dialogs = await browserModule('dialogs.js', { ...core, openModal: options => { modal = options; } });
-  const forms = await browserModule('forms.js', { ...core, FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name] ?? ''; } getAll() { return ['chat']; } }, api: async (path, options) => { calls.push(plain({ path, ...options })); return { group: { id: 'created', models: [], virtualKeys: [] } }; }, closeModal() {}, loadState: async () => true, navigate() {}, toast() {}, openSecretModal() {} });
-  async function submit(kind, overrides = {}, source = 'virtual') {
+  const dialogs = await browserModule('dialogs.js', { ...core, renderModelCatalog: () => '', renderModelProtocolFields: () => '', renderReasoningEditor: () => '', openModal: options => { modal = options; } });
+  const forms = await browserModule('forms.js', { ...core, reasoningFromForm: () => ({}), FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name] ?? ''; } getAll() { return ['chat']; } }, api: async (path, options) => { calls.push(plain({ path, ...options })); const model = options.body.model ?? options.body; return { group: { id: 'created', models: [{ id: model.id, pricing: ignorePricing ? undefined : model.pricing }], virtualKeys: [] } }; }, closeModal() {}, loadState: async () => true, navigate() {}, toast() {}, openSecretModal() {} });
+  async function submit(kind, overrides = {}, source = 'virtual', dataset = {}) {
     const error = { textContent: '', classList: { add() {}, remove() {} } };
-    const form = { dataset: { form: kind, source, keyId: 'key-1', group: 'demo' }, fields: { id: 'created', group: 'demo', baseURL: 'http://127.0.0.1:1', upstreamApiKey: 'synthetic', models: 'model', rateRpm: '0', rateMaxConcurrent: '0', ...overrides }, querySelector: selector => selector === '.form-error' ? error : null };
+    const form = { dataset: { form: kind, source, keyId: 'key-1', group: 'demo', ...dataset }, fields: { id: 'created', group: 'demo', baseURL: 'http://127.0.0.1:1', upstreamApiKey: 'synthetic', models: 'model', rateRpm: '0', rateMaxConcurrent: '0', ...overrides }, querySelector: selector => selector === '.form-error' ? error : null };
     await forms.handleSubmit({ target: { closest: () => form }, preventDefault() {} });
     return error.textContent;
   }
@@ -130,4 +130,116 @@ test('negative, fractional, unsafe and nonnumeric MR limits fail before any requ
     assert.match(await h.submit('virtual-key', { ['tokenLimit_' + name]: value }), /非负安全整数/);
   }
   assert.equal(h.calls.length, 0);
+});
+
+test('model editor serializes explicit zero, optional rates, currency and clearing without pricing legacy models', async () => {
+  const h = await formHarness();
+  const group = h.core.app.data.groups[0];
+  const pricing = { currency: 'CNY', inputPerMillion: 0, outputPerMillion: 1.23, cachedInputPerMillion: 0, multiplier: 0.25 };
+  group.models.push({ id: 'priced', pricing });
+  h.dialogs.openModelModal(group, group.models[0]);
+  assert.match(h.modal.body, /value="CNY" selected/);
+  assert.match(h.modal.body, /name="pricing_inputPerMillion" value="0"/);
+  assert.match(h.modal.body, /name="pricing_multiplier" value="0.25"/);
+  const fields = { pricingCurrency: 'CNY', pricing_inputPerMillion: '0', pricing_outputPerMillion: '1.23', pricing_cachedInputPerMillion: '0', pricing_multiplier: '0.25' };
+  assert.equal(await h.submit('model', fields), '');
+  assert.deepEqual(h.calls.at(-1).body.model.pricing, pricing);
+  assert.equal(await h.submit('model', { ...fields, pricing_cachedInputPerMillion: '', pricing_multiplier: '' }), '');
+  assert.deepEqual(h.calls.at(-1).body.model.pricing, { currency: 'CNY', inputPerMillion: 0, outputPerMillion: 1.23 });
+  await h.submit('model'); assert.equal(h.calls.at(-1).body.model.pricing, undefined);
+  await h.submit('model', {}, 'virtual', { modelId: 'priced' }); assert.equal(h.calls.at(-1).body.pricing, null);
+  const count = h.calls.length;
+  for (const invalid of [{ pricing_outputPerMillion: '' }, { pricing_multiplier: 'NaN' }, { pricingCurrency: 'EUR' }, { pricing_inputPerMillion: '-1' }, { pricing_outputPerMillion: '1000000.000001' }, { pricing_cachedInputPerMillion: '0.0000001' }]) {
+    assert.ok(await h.submit('model', { ...fields, ...invalid }));
+  }
+  assert.equal(h.calls.length, count);
+});
+
+test('a successful HTTP response that dropped the tariff is a failed price save', async () => {
+  const h = await formHarness({ ignorePricing: true });
+  assert.match(await h.submit('model', { pricingCurrency: 'USD', pricing_inputPerMillion: '1', pricing_outputPerMillion: '2' }), /未确认保存模型单价/);
+});
+
+test('all MR cap dialogs support independent six-decimal limits; pass-through keys have no billing fields', async () => {
+  const h = await formHarness(), group = h.core.app.data.groups[0];
+  for (const open of [() => h.dialogs.openVirtualKeyModal(group.id), () => h.dialogs.openCreateGroupModal(), () => h.dialogs.openCloneModal(group), () => h.dialogs.openKeyLabelModal({ id: 'k', billingLimits: { CNY: 2 } }, 'virtual', group.id)]) {
+    open(); assert.match(h.modal.body, /name="billingLimit_USD"/); assert.match(h.modal.body, /name="billingLimit_CNY"/);
+    assert.match(h.modal.body, /已结算/); assert.match(h.modal.body, /上游账单/);
+  }
+  assert.match(h.modal.body, /data-billing-currencies="CNY"/); assert.match(h.modal.body, /name="billingLimit_CNY" value="2"/);
+  for (const kind of ['virtual-key', 'create-group', 'clone-group', 'key-label']) {
+    assert.equal(await h.submit(kind, { billingLimit_USD: '0.000001' }), '');
+    assert.deepEqual(h.calls.at(-1).body.billingLimits, { USD: 0.000001 });
+    assert.equal(await h.submit(kind), ''); assert.equal(h.calls.at(-1).body.billingLimits, undefined);
+  }
+  await h.submit('key-label', {}, 'virtual', { billingCurrencies: 'CNY' });
+  assert.deepEqual(h.calls.at(-1).body.billingLimits, { CNY: 0 });
+  const count = h.calls.length;
+  for (const bad of ['9007199.254741', '-1', '1e-7', 'Infinity']) assert.ok(await h.submit('virtual-key', { billingLimit_CNY: bad }));
+  assert.equal(h.calls.length, count);
+  h.dialogs.openKeyLabelModal({ id: 'k' }, 'api', group.id); assert.doesNotMatch(h.modal.body, /billingLimit_/);
+  await h.submit('key-label', { billingLimit_CNY: '2' }, 'api'); assert.equal(h.calls.at(-1).body.billingLimits, undefined);
+});
+
+const billing = { today: { USD: 0, CNY: 0.000000001 }, total: { USD: 27.123456789, CNY: 2.5 } };
+test('home shows settled native currencies independently, validates new data and preserves the previous snapshot', async () => {
+  const h = await usageHarness();
+  assert.match(h.renderTokenUsage(), /USD <b>—/);
+  h.replies.push({ usage: { ...usage, billing } }); assert.equal(await h.loadTokenUsage(), true);
+  assert.match(h.node.innerHTML, /今日已结算费用.*?USD <b>0.00<.*?CNY <b>0.000000001</);
+  assert.match(h.node.innerHTML, /累计已结算费用.*?USD <b>27.123456789<.*?CNY <b>2.50</);
+  h.replies.push({ usage: { ...usage, billing: { ...billing, total: { USD: -1, CNY: 0 } } } });
+  assert.equal(await h.loadTokenUsage(), false); assert.match(h.node.innerHTML, /保留上次用量/); assert.match(h.node.innerHTML, /27.123456789/);
+});
+
+test('per-key spend reads only the selected identity, reports failures and ignores detached or logged-out views', async () => {
+  for (const outcome of ['success', 'error', 'detach', 'session']) {
+    const h = await usageHarness(), pending = deferred(), calls = []; let modal;
+    const dialogs = await browserModule('dialogs.js', { ...h, api: async path => { calls.push(path); return pending.promise; }, openModal: options => { modal = options; } });
+    dialogs.openKeyUsageModal({ id: 'a/b', label: 'Client' }, 'group west');
+    const panel = { isConnected: true, textContent: 'pending', innerHTML: '' };
+    const done = modal.onMount({ querySelector: () => panel });
+    if (outcome === 'detach') panel.isConnected = false;
+    if (outcome === 'session') h.app.csrf = 'different-session';
+    pending.resolve(outcome === 'error' ? {} : { usage: { ...usage, billing }, billingLimits: { CNY: 12.5 } });
+    await done; assert.deepEqual(calls, ['/api/token-usage?group=group%20west&keyId=a%2Fb']);
+    if (outcome === 'success') { assert.match(panel.innerHTML, /USD 不限 · CNY 12.50/); assert.match(panel.innerHTML, /27.123456789/); }
+    else if (outcome === 'error') assert.match(panel.textContent, /暂时无法加载/);
+    else { assert.equal(panel.innerHTML, ''); assert.equal(panel.textContent, 'pending'); }
+  }
+});
+
+test('entry build defers deep links, carries focus and rejects stale session or route callbacks', async () => {
+  for (const invalidation of ['none', 'logout', 'session', 'route', 'hash', 'detached']) {
+    const app = { authenticated: true, csrf: 'session-a', route: { name: 'groups' }, data: {} };
+    const location = { hash: '#/groups' };
+    const stage = { isConnected: true };
+    let remaining = 300;
+    let callback;
+    let focused = 0;
+    const heading = { setAttribute() {}, focus() { focused += 1; } };
+    const view = { querySelector: selector => selector === 'h1' ? heading : null };
+    const router = await browserModule('router.js', {
+      app, location, document: { body: { dataset: {} }, querySelector: () => stage },
+      clearTimeout() {}, setTimeout(fn) { callback = fn; return 1; }, buildRemaining: () => remaining,
+      $: selector => selector === '#view' ? view : null, updateChrome() {}, renderGroupsPage: () => 'groups',
+      stopEye() {}, cleanupOrbit() {}, standDownCrt() {}, loadGroupTokenUsage() {},
+      applyKeyReveals() {}, filterGroups() {}, filterKeys() {}, updateLiveStats() {},
+    });
+    router.render({ focus: true });
+    assert.equal(view.innerHTML, undefined);
+    assert.equal(focused, 0);
+    remaining = 0;
+    if (invalidation === 'logout') app.authenticated = false;
+    if (invalidation === 'session') app.csrf = 'session-b';
+    if (invalidation === 'route') app.route = { name: 'keys' };
+    if (invalidation === 'hash') location.hash = '#/keys';
+    if (invalidation === 'detached') stage.isConnected = false;
+    callback();
+    assert.equal(focused, invalidation === 'none' ? 1 : 0, invalidation);
+    if (invalidation === 'none') {
+      router.render();
+      assert.equal(focused, 1, 'background refresh preserves focus');
+    } else assert.equal(view.innerHTML, undefined);
+  }
 });

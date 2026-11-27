@@ -161,7 +161,7 @@ test('discovery timeout covers a slow upstream response body', async t => {
 test('admin discovery requires session and CSRF, returns metadata and leaves configuration unchanged', async t => {
   const calls = [];
   const baseURL = await listen(t, http.createServer((req, res) => {
-    calls.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
+    calls.push({ method: req.method, path: req.url, authorization: req.headers.authorization, key:req.headers['x-api-key'], project:req.headers['openai-project'], organization:req.headers['openai-organization'] });
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ data: [{ id: 'discovered', context_window: 64000, max_output_tokens: 4096, reasoning_efforts: { low: 'low', high: 'high' }, supported_endpoints: ['chat', 'responses'] }] }));
   }));
@@ -187,7 +187,14 @@ test('admin discovery requires session and CSRF, returns metadata and leaves con
   assert.deepEqual(result.protocols, ['chat', 'responses']);
   assert.equal(result.models[0].contextWindow, 64000);
   assert.deepEqual(result.models[0].availableReasoningEfforts, ['low', 'high']);
-  assert.deepEqual(calls, [{ method: 'GET', path: '/v1/models', authorization: 'Bearer ' + SECRET }]);
+  assert.deepEqual(calls, [{ method: 'GET', path: '/v1/models', authorization: 'Bearer ' + SECRET, key:undefined, project:undefined, organization:undefined }]);
+  const contextual = body => fetch(adminURL + '/api/groups/discover', {method:'POST',headers:{'content-type':'application/json',cookie,'x-csrf-token':session.csrfToken},body:JSON.stringify({...input,baseURL,...body})});
+  assert.equal((await contextual({auth:'x-api-key',project:'project-new',organization:'org-new'})).status,200);
+  assert.equal(calls.at(-1).key,SECRET); assert.equal(calls.at(-1).authorization,undefined);
+  assert.equal(calls.at(-1).project,'project-new'); assert.equal(calls.at(-1).organization,'org-new');
+  const count = calls.length;
+  for (const body of [{auth:'invalid'},{project:'bad header'},{organization:'bad\r\nheader'}]) assert.equal((await contextual(body)).status,400);
+  assert.equal(calls.length,count);
   assert.equal(await readFile(configPath, 'utf8'), original);
   assert.equal(reloads, 0);
 });
@@ -229,9 +236,11 @@ test('saved group discovery is read-only, resolves the selected route and reject
   assert.deepEqual(calls,[{method:'GET',path:'/anthropic/v1/models',auth:undefined,apiKey:'saved-route-key'},{method:'GET',path:'/v1/models',auth:'Bearer '+SECRET,apiKey:undefined}]);
   assert.equal(await readFile(configPath,'utf8'),original);
   const save = body => fetch(url+'/api/groups/g/models/m',{method:'PATCH',headers,body:JSON.stringify(body)});
-  for (const declaration of [['google','embeddings','images'],[],null]) {
+  for (const [declaration, effective] of [[['chat','google'],['chat']], [['google','embeddings','images'],[]], [[],[]], [null,['chat','messages']]]) {
     const response = await save({supportedProtocols: declaration}); assert.equal(response.status,200);
     const data = await response.json(); assert.deepEqual(data.group.models[0].supportedProtocols,declaration);
+    assert.deepEqual(data.group.models[0].effectiveProtocols,effective);
+    assert.deepEqual(data.group.protocols,['chat','messages']);
     const raw = JSON.parse(await readFile(configPath,'utf8')).groups[0].models[0];
     if (declaration === null) assert.equal(Object.hasOwn(raw,'supportedProtocols'),false); else assert.deepEqual(raw.supportedProtocols,declaration);
   }

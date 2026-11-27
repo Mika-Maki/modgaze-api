@@ -19,7 +19,7 @@ function clamp(value, min, max) {
 }
 
 function compactMode() {
-  return window.matchMedia('(max-width: 1080px), (max-height: 720px)').matches;
+  return window.matchMedia('(max-width: 1080px), (max-height: 660px)').matches;
 }
 
 function edgePoint(card, target) {
@@ -226,6 +226,37 @@ function setCardFromEvent(event) {
   if (card) setActive(card.dataset.module);
 }
 
+function setParallax(event) {
+  if (!currentStage || compactMode() || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const rect = currentStage.getBoundingClientRect();
+  currentStage.classList.add('is-tracking');
+  currentStage.style.setProperty('--px', ((event.clientX / window.innerWidth) * 2 - 1).toFixed(3));
+  currentStage.style.setProperty('--py', ((event.clientY / window.innerHeight) * 2 - 1).toFixed(3));
+  currentStage.style.setProperty('--cx', (event.clientX - rect.left).toFixed(1) + 'px');
+  currentStage.style.setProperty('--cy', (event.clientY - rect.top).toFixed(1) + 'px');
+  const card = event.target.closest ? event.target.closest('.orbit-card') : null;
+  if (!card) return;
+  const cardRect = card.getBoundingClientRect();
+  if (!cardRect.width) return;
+  const x = (event.clientX - cardRect.left) / cardRect.width - 0.5;
+  const y = (event.clientY - cardRect.top) / cardRect.height - 0.5;
+  card.style.setProperty('--rx', (-y * 5.2).toFixed(2) + 'deg');
+  card.style.setProperty('--ry', (x * 6.4).toFixed(2) + 'deg');
+  card.style.setProperty('--sheen-x', ((x + 0.5) * 100).toFixed(1) + '%');
+  card.style.setProperty('--sheen-y', ((y + 0.5) * 100).toFixed(1) + '%');
+}
+
+function clearParallax() {
+  if (!currentStage) return;
+  currentStage.classList.remove('is-tracking');
+  currentStage.style.setProperty('--px', '0');
+  currentStage.style.setProperty('--py', '0');
+  currentStage.querySelectorAll('.orbit-card').forEach(function (card) {
+    card.style.removeProperty('--rx');
+    card.style.removeProperty('--ry');
+  });
+}
+
 function initOrbit(stage) {
   cleanupOrbit();
   currentStage = stage;
@@ -234,6 +265,8 @@ function initOrbit(stage) {
   observer = new ResizeObserver(scheduleLayout);
   observer.observe(stage);
   stage.addEventListener('pointerover', setCardFromEvent);
+  stage.addEventListener('pointermove', setParallax, { passive: true });
+  stage.addEventListener('pointerleave', clearParallax, { passive: true });
   stage.addEventListener('focusin', setCardFromEvent);
   stage.addEventListener('pointerout', function (event) {
     const card = event.target.closest ? event.target.closest('.orbit-card') : null;

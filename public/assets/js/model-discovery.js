@@ -65,8 +65,9 @@ export function mountGroupDiscovery(form) {
     const shown = state.models.slice(0, 100);
     preview.innerHTML = '<div class="flex items-center justify-between gap-2"><span class="field-hint">已选 ' + state.models.filter(model => selected.has(model.id)).length + ' / ' + state.models.length + ' 个上游模型</span><div class="chip-row"><button class="btn btn-sm btn-ghost" type="button" data-discovery-select="all">全选</button><button class="btn btn-sm btn-ghost" type="button" data-discovery-select="none">取消选择</button></div></div>' +
       '<div class="table-wrap" style="max-height:280px;overflow:auto"><table><thead><tr><th>导入</th><th>模型</th><th>上下文</th><th>最大输入</th><th>最大输出</th><th>思考等级</th><th>上游声明协议</th></tr></thead><tbody>' + shown.map(model => {
-        const protocols = Array.isArray(model.protocols) ? model.protocols.map(protocol => PROTOCOL_LABEL[protocol] || protocol).join('、') || '无兼容协议' : '未声明';
-        return '<tr><td><input type="checkbox" data-discovery-id="' + esc(model.id) + '" aria-label="导入 ' + esc(model.id) + '" ' + (selected.has(model.id) ? 'checked' : '') + '></td><td><code>' + esc(model.id) + '</code>' + (model.name ? '<div class="field-hint">' + esc(model.name) + '</div>' : '') + '</td><td>' + esc(model.contextWindow ?? '未声明') + '</td><td>' + esc(model.maxInputTokens ?? '未声明') + '</td><td>' + esc(model.maxOutputTokens ?? '未声明') + '</td><td>' + esc(modelSummary(model)) + '</td><td>' + esc(protocols) + '</td></tr>';
+        const selectedProtocols = form.discoveredModels.get(model.id)?.supportedProtocols;
+        const protocols = PROTOCOLS.map(p => '<label class="checkbox-row"><input type="checkbox" data-discovery-protocol="' + p + '" data-model="' + esc(model.id) + '"' + ((selectedProtocols ?? source().protocols).includes(p) ? ' checked' : '') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('');
+        return '<tr><td><input type="checkbox" data-discovery-id="' + esc(model.id) + '" aria-label="导入 ' + esc(model.id) + '" ' + (selected.has(model.id) ? 'checked' : '') + '></td><td><code>' + esc(model.id) + '</code>' + (model.name ? '<div class="field-hint">' + esc(model.name) + '</div>' : '') + '</td><td>' + esc(model.contextWindow ?? '未声明') + '</td><td>' + esc(model.maxInputTokens ?? '未声明') + '</td><td>' + esc(model.maxOutputTokens ?? '未声明') + '</td><td>' + esc(modelSummary(model)) + '</td><td>' + protocols + '</td></tr>';
       }).join('') + '</tbody></table></div>' + (state.models.length > shown.length ? '<span class="field-hint">仅预览前 100 个模型；完整选择可在模型 ID 列表中调整。</span>' : '');
   }
   function invalidate() {
@@ -85,7 +86,7 @@ export function mountGroupDiscovery(form) {
   }
   async function discover(force = false) {
     clearTimeout(state.timer);
-    if (state.disposed || !checkOrigin()) return;
+    if (state.disposed || field('type')?.value === 'merged' || !checkOrigin()) return;
     const body = source();
     const requested = fingerprint(body);
     if (state.pending?.fingerprint === requested) return state.pending.promise;
@@ -136,7 +137,7 @@ export function mountGroupDiscovery(form) {
   }
   function schedule() {
     clearTimeout(state.timer);
-    if (!automatic.checked || state.disposed) return;
+    if (!automatic.checked || state.disposed || field('type')?.value === 'merged') return;
     const body = source();
     if (!body.baseURL || !body.upstreamApiKey) return;
     try { if (!['http:', 'https:'].includes(new URL(body.baseURL).protocol)) return; } catch { return; }
@@ -153,6 +154,22 @@ export function mountGroupDiscovery(form) {
   }
   function onChange(event) {
     const target = event.target;
+    if (target.dataset.discoveryProtocol) {
+      const model = form.discoveredModels.get(target.dataset.model);
+      if (model) {
+        const selected = new Set(model.supportedProtocols ?? source().protocols);
+        if (target.checked) {
+          selected.add(target.dataset.discoveryProtocol);
+          const routeInput = protocolInputs.find(input => input.value === target.dataset.discoveryProtocol);
+          if (routeInput) routeInput.checked = true;
+          state.protocolsEdited = true;
+          if (state.fingerprint) state.fingerprint = fingerprint(source());
+        } else selected.delete(target.dataset.discoveryProtocol);
+        model.supportedProtocols = [...selected];
+      }
+      return;
+    }
+    if (target.name === 'type') { invalidate(); area.value = ''; if (target.value !== 'merged') schedule(); return; }
     if (['baseURL', 'upstreamApiKey'].includes(target.name)) {
       const current = fingerprint(source());
       if (state.fingerprint !== current && state.pending?.fingerprint !== current) onInput(event);
@@ -232,32 +249,51 @@ export function mountGroupDiscovery(form) {
 
 // The server resolves the saved route and credential. The browser sends neither.
 export function renderModelCatalog(group, model) {
-  const protocols = PROTOCOLS.filter(protocol => group.routes?.[protocol]);
-  const declared = Array.isArray(model?.supportedProtocols);
-  return '<section class="field span-2"><label>按上游探测选择模型协议</label>' +
-    (protocols.length ? '<div class="chip-row"><select name="catalogProtocol" class="select" aria-label="用于获取目录的分组路由">' +
-      protocols.map(p => '<option value="' + p + '">' + PROTOCOL_LABEL[p] + '</option>').join('') +
+  const protocols = group.type === 'merged' ? group.upstreams.filter(u => u.enabled !== false).map(u => u.protocol) : PROTOCOLS.filter(protocol => group.routes?.[protocol]);
+  return '<section class="field span-2">' +
+    (model ? '<label>按上游声明选择模型协议</label>' :
+      '<fieldset class="field"><legend>添加方式</legend><div class="chip-row"><label class="checkbox-row"><input type="radio" name="modelSource" value="manual"' + (protocols.length ? '' : ' checked') + '> 手动填写</label><label class="checkbox-row"><input type="radio" name="modelSource" value="upstream"' + (protocols.length ? ' checked' : ' disabled') + '> 从上游获取并自动填入</label></div></fieldset>') +
+    (protocols.length ? '<div class="field" data-catalog-panel><div class="chip-row"><select name="catalogProtocol" class="select" aria-label="用于获取目录的分组路由">' +
+      (group.type === 'merged' ? group.upstreams.filter(u => u.enabled !== false).map(u => '<option value="' + esc(u.protocol) + '" data-upstream="' + esc(u.id) + '">' + esc(u.name || u.id) + ' · ' + PROTOCOL_LABEL[u.protocol] + '</option>') : protocols.map(p => '<option value="' + p + '">' + PROTOCOL_LABEL[p] + '</option>')).join('') +
       '</select><button type="button" class="btn btn-sm" data-catalog-fetch>获取上游模型列表</button></div>' +
-      (model ? '' : '<label>选择模型并带入能力<select class="select" name="catalogModel" disabled><option value="">请先获取列表</option></select></label>') +
-      '<button class="btn btn-sm" type="button" data-catalog-apply disabled>应用当前模型的上游声明协议</button>' : '<span class="field-hint">没有已配置的分组路由，请手动填写模型。</span>') +
-    '<span class="field-hint" role="status" aria-live="polite" data-catalog-status></span></section>' +
-    '<fieldset class="field span-2"><legend>模型可用协议</legend><label class="checkbox-row"><input type="checkbox" name="inheritProtocols" ' + (!declared ? 'checked' : '') + '> 继承可用路由（清除模型声明）</label><div class="chip-row">' +
-    PROTOCOLS.map(p => '<label class="checkbox-row"><input type="checkbox" name="supportedProtocols" value="' + p + '" ' + (declared && model.supportedProtocols.includes(p) ? 'checked' : '') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('') +
-    '</div><span class="field-hint">手动勾选会退出继承；不继承且没有勾选时，不允许任何协议。</span></fieldset>' +
-    '<fieldset class="field span-2"><legend>主动实测协议（可能收费）</legend><span class="field-hint">只向已配置的路由发送真实请求。Images 每次生成 1 张图。成功结果会加入模型协议，未知结果不会删除已有选择。</span><div class="chip-row">' +
-    PROTOCOLS.map(p => '<label class="checkbox-row"><input type="checkbox" name="probeProtocol" value="' + p + '" ' + (model?.routes?.[p] || group.routes?.[p] ? '' : 'disabled') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('') +
-    '</div><button type="button" class="btn btn-sm" data-probe-run>实测所选协议…</button><span role="status" aria-live="polite" class="field-hint" data-probe-status></span></fieldset>';
+      (model ? '' : '<label class="field">选择上游模型<select class="select" name="catalogModel" disabled><option value="">请选择上游模型</option></select></label>') +
+      '<button class="btn btn-sm" type="button" data-catalog-apply disabled>应用当前模型的上游声明协议</button></div>' : '<span class="field-hint">没有已配置的分组路由，请先添加路由，或手动填写模型。</span>') +
+    '<span class="field-hint" role="status" aria-live="polite" data-catalog-status></span></section>';
 }
 
-export function mountModelCatalog(form) {
+export function renderModelProtocolFields(group, model) {
+  const declared = Array.isArray(model?.supportedProtocols);
+  return '<fieldset class="field span-2"><legend>模型可用协议</legend><label class="checkbox-row"><input type="checkbox" name="inheritProtocols" ' + (!declared ? 'checked' : '') + '> 继承可用路由（清除模型声明）</label><div class="chip-row">' +
+    PROTOCOLS.map(p => '<label class="checkbox-row"><input type="checkbox" name="supportedProtocols" value="' + p + '" ' + (declared && model.supportedProtocols.includes(p) ? 'checked' : '') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('') +
+    '</div><span class="field-hint">可多选。关闭继承并清空选择，会停用此模型的全部协议。</span></fieldset>' +
+    '<details class="field span-2"><summary>主动实测协议（可能收费）</summary><fieldset class="field"><legend>选择要测试的协议</legend><span class="field-hint">实测会请求上游，Images 会生成 1 张图。通过的协议将加入此模型。</span><div class="chip-row">' +
+    PROTOCOLS.map(p => '<label class="checkbox-row"><input type="checkbox" name="probeProtocol" value="' + p + '" ' + ((group.type === 'merged' ? group.upstreams.some(u => u.enabled !== false && u.protocol === p && (!model?.upstreamIds?.length || model.upstreamIds.includes(u.id))) : model?.routes?.[p] || group.routes?.[p]) ? '' : 'disabled') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('') +
+    '</div><button type="button" class="btn btn-sm" data-probe-run>实测所选协议…</button><span role="status" aria-live="polite" class="field-hint" data-probe-status></span></fieldset></details>';
+}
+
+export function mountModelCatalog(form, group) {
   const field = name => form.querySelector('[name="' + name + '"]');
   const route = field('catalogProtocol'), picker = field('catalogModel');
+  const panel = form.querySelector('[data-catalog-panel]');
   const inherit = field('inheritProtocols'), checks = [...form.querySelectorAll('[name="supportedProtocols"]')];
   const fetchButton = form.querySelector('[data-catalog-fetch]'), apply = form.querySelector('[data-catalog-apply]');
   const status = form.querySelector('[data-catalog-status]');
-  let catalog = new Map(), request, probe;
+  let catalog = new Map(), catalogSource = '', importedId, request, probe;
+  let automaticProtocols = false;
   const probeChecks = [...form.querySelectorAll('[name="probeProtocol"]')];
   const probeButton = form.querySelector('[data-probe-run]'), probeStatus = form.querySelector('[data-probe-status]');
+  const merged = group?.type === 'merged';
+  const bindings = merged ? [...form.querySelectorAll('[name="upstreamIds"]')] : [];
+  const selectedUpstreams = () => bindings.filter(input => input.checked).map(input => input.value);
+  function updateProbeChoices() {
+    if (!merged) return;
+    const ids = selectedUpstreams();
+    for (const check of probeChecks) {
+      check.disabled = !group.upstreams.some(upstream => upstream.enabled !== false && upstream.protocol === check.value && (!ids.length || ids.includes(upstream.id)));
+      if (check.disabled) check.checked = false;
+    }
+  }
+  updateProbeChoices();
   function cancelProbe() {
     probe?.abort(); probe = null;
     if (probeButton) probeButton.disabled = false;
@@ -265,6 +301,7 @@ export function mountModelCatalog(form) {
   }
   async function runProbe() {
     const model = field('id').value.trim(), upstreamModel = field('upstreamModel').value.trim();
+    const upstreamIds = selectedUpstreams();
     const protocols = probeChecks.filter(c => c.checked && !c.disabled).map(c => c.value);
     if (!model || !protocols.length) { probeStatus.textContent = '请填写模型 ID 并选择至少一个已配置的协议。'; return; }
     const names = protocols.map(p => PROTOCOL_LABEL[p]).join('、');
@@ -272,10 +309,11 @@ export function mountModelCatalog(form) {
     cancelProbe(); const controller = probe = new AbortController();
     probeButton.disabled = true; probeStatus.textContent = '正在实测…';
     try {
-      const response = await api('/api/groups/' + encodeURIComponent(form.dataset.group) + '/probe-protocols', { method: 'POST', body: { model, ...(upstreamModel ? {upstreamModel} : {}), protocols }, signal: controller.signal });
-      if (probe !== controller || field('id').value.trim() !== model || field('upstreamModel').value.trim() !== upstreamModel) return;
+      const response = await api('/api/groups/' + encodeURIComponent(form.dataset.group) + '/probe-protocols', { method: 'POST', body: { model, ...(upstreamModel ? {upstreamModel} : {}), protocols, ...(merged ? {upstreamIds} : {}) }, signal: controller.signal });
+      if (probe !== controller || field('id').value.trim() !== model || field('upstreamModel').value.trim() !== upstreamModel || JSON.stringify(selectedUpstreams()) !== JSON.stringify(upstreamIds)) return;
       const positive = protocols.filter(p => response.protocols.includes(p));
       if (positive.length) {
+        if (inherit.checked) for (const c of checks) c.checked = merged ? group.upstreams.some(u => u.enabled !== false && u.protocol === c.value && (!upstreamIds.length || upstreamIds.includes(u.id))) : Boolean(group.routes?.[c.value] || group.models?.find(m => m.id === model)?.routes?.[c.value]);
         inherit.checked = false;
         for (const c of checks) if (positive.includes(c.value)) c.checked = true;
       }
@@ -285,7 +323,7 @@ export function mountModelCatalog(form) {
   }
   const current = () => catalog.get(field('upstreamModel').value.trim() || field('id').value.trim());
   function reset() {
-    request?.abort(); request = null; catalog.clear();
+    request?.abort(); request = null; catalog.clear(); catalogSource = '';
     if (picker) { picker.innerHTML = '<option value="">请选择上游模型</option>'; picker.disabled = true; }
     if (apply) apply.disabled = true;
     if (fetchButton) fetchButton.disabled = false;
@@ -303,40 +341,117 @@ export function mountModelCatalog(form) {
     for (const check of checks) check.checked = m.protocols.includes(check.value);
   }
   async function fetchCatalog() {
+    if (!route || !fetchButton) return;
     reset(); const controller = request = new AbortController();
     fetchButton.disabled = true; status.textContent = '正在获取上游目录…';
     try {
-      const result = await api('/api/groups/' + encodeURIComponent(form.dataset.group) + '/discover', { method: 'POST', body: { protocol: route.value }, signal: controller.signal });
+      const upstreamId = route.selectedOptions?.[0]?.dataset.upstream;
+      const result = await api('/api/groups/' + encodeURIComponent(form.dataset.group) + '/discover', { method: 'POST', body: { protocol: route.value, ...(upstreamId ? {upstreamId} : {}) }, signal: controller.signal });
       if (request !== controller) return;
       catalog = new Map(result.models.map(m => [m.id, m]));
+      catalogSource = result.metadataSource || (route.value === 'google' ? 'upstream /v1beta/models' : 'upstream /v1/models');
       if (picker) {
-        picker.innerHTML = '<option value="">请选择上游模型</option>' + [...catalog.values()].map(m => '<option value="' + esc(m.id) + '">' + esc(m.id) + '</option>').join('');
+        picker.innerHTML = '<option value="">请选择上游模型</option>' + [...catalog.values()].map(m => '<option value="' + esc(m.id) + '">' + esc(m.id) + (m.name ? ' · ' + esc(m.name) : '') + '</option>').join('');
         picker.disabled = !catalog.size;
       }
-      describe(); status.textContent = '已获取 ' + catalog.size + ' 个模型。' + status.textContent + (result.warnings || []).join(' ');
+      describe(); status.textContent = (catalog.size ? '已获取 ' + catalog.size + ' 个模型。' + (picker ? '' : status.textContent) : '上游未返回可用模型，仍可手动填写。') + (result.warnings || []).join(' ');
     } catch (error) { if (request === controller) status.textContent = '获取失败：' + error.message + '。仍可手动填写。'; }
     finally { if (request === controller) { request = null; fetchButton.disabled = false; } }
   }
   function change(event) {
     const target = event.target;
+    if (bindings.includes(target)) { cancelProbe(); updateProbeChoices(); return; }
+    if (target.name === 'modelSource') {
+      cancelProbe(); reset();
+      const upstream = target.value === 'upstream';
+      if (panel) { panel.hidden = !upstream; panel.style.display = upstream ? '' : 'none'; }
+      if (upstream) void fetchCatalog();
+      return;
+    }
     if ([route, picker, inherit, ...checks, ...probeChecks].includes(target)) cancelProbe();
-    if (target === route) { reset(); return; }
-    if (checks.includes(target)) { inherit.checked = false; return; }
+    if (target === route) {
+      reset();
+      if (picker && panel && !panel.hidden) void fetchCatalog();
+      return;
+    }
+    if (checks.includes(target)) { automaticProtocols = false; inherit.checked = false; return; }
+    if (target === inherit) automaticProtocols = false;
     if (target === inherit && inherit.checked) { for (const check of checks) check.checked = false; return; }
     if (target !== picker || !picker) return;
     const m = catalog.get(picker.value); if (!m) return;
     for (const name of ['id', 'name', 'contextWindow', 'maxInputTokens', 'maxOutputTokens']) field(name).value = m[name] ?? '';
     field('upstreamModel').value = ''; field('input').value = (m.input || []).join(', ');
-    form.dataset.catalogSource = m.metadataSource || (route.value === 'google' ? 'upstream /v1beta/models' : 'upstream /v1/models');
+    importedId = m.id;
+    form.dataset.catalogSource = m.metadataSource || catalogSource;
     form.querySelector('[data-model-reasoning]').innerHTML = renderReasoningEditor({ ...m, reasoningPreset: null });
-    mountReasoningEditor(form); useDeclared(m); describe();
+    mountReasoningEditor(form);
+    if (automaticProtocols) { inherit.checked = true; for (const c of checks) c.checked = false; }
+    useDeclared(m); automaticProtocols = Array.isArray(m.protocols);
+    if (merged) {
+      const sourceId = route.selectedOptions?.[0]?.dataset.upstream;
+      if (sourceId) for (const binding of bindings) binding.checked = binding.value === sourceId;
+      updateProbeChoices();
+    }
+    describe();
+    status.textContent = '已自动填入 · 上下文 ' + (m.contextWindow ?? '未声明') + ' · 输入 ' + (m.input?.join('、') || '未声明') + '。' + status.textContent;
   }
-  const input = event => { if (['id','upstreamModel'].includes(event.target.name)) { cancelProbe(); if (catalog.size) describe(); } };
+  const input = event => {
+    if (!['id', 'upstreamModel'].includes(event.target.name)) return;
+    cancelProbe();
+    const id = field('upstreamModel').value.trim() || field('id').value.trim();
+    if (importedId && id !== importedId) { delete form.dataset.catalogSource; importedId = null; }
+    if (picker && picker.value !== id) picker.value = '';
+    if (catalog.size) describe();
+  };
   function click(event) {
     if (probeButton && event.target.closest('[data-probe-run]') === probeButton) void runProbe();
     if (fetchButton && event.target.closest('[data-catalog-fetch]') === fetchButton) void fetchCatalog();
     if (apply && event.target.closest('[data-catalog-apply]') === apply) { useDeclared(current()); describe(); }
   }
   form.addEventListener('change', change); form.addEventListener('input', input); form.addEventListener('click', click);
+  if (field('modelSource') && form.querySelector('[name="modelSource"]:checked')?.value === 'upstream') void fetchCatalog();
   return () => { cancelProbe(); reset(); form.removeEventListener('change', change); form.removeEventListener('input', input); form.removeEventListener('click', click); };
+}
+
+export function mountBulkCatalog(form, group) {
+  const route = form.querySelector('[name="catalogProtocol"]');
+  const area = form.querySelector('[name="models"]');
+  const unusedApply = form.querySelector('[data-catalog-apply]');
+  if (unusedApply) unusedApply.hidden = true;
+  const status = form.querySelector('[data-catalog-status]');
+  const button = form.querySelector('[data-catalog-fetch]');
+  const panel = form.querySelector('[data-bulk-catalog]');
+  let request;
+  let lastAutomatic = '';
+  form.discoveredModels = new Map();
+  async function fetchModels() {
+    if (!route) return;
+    request?.abort(); const controller = request = new AbortController();
+    form.discoveredModels.clear(); panel.innerHTML = '';
+    if (area.value === lastAutomatic) area.value = '';
+    lastAutomatic = '';
+    const draftAtStart = area.value;
+    status.textContent = '正在获取 Provider 模型…'; button.disabled = true;
+    try {
+      const upstreamId = route.selectedOptions?.[0]?.dataset.upstream;
+      const result = await api('/api/groups/' + encodeURIComponent(group.id) + '/discover', {method:'POST', body:{protocol:route.value, ...(upstreamId ? {upstreamId} : {})}, signal:controller.signal});
+      if (request !== controller) return;
+      for (const m of result.models || []) form.discoveredModels.set(m.id, {...importedModel(m, result.metadataSource), ...(upstreamId ? {upstreamIds:[upstreamId]} : {})});
+      panel.innerHTML = [...form.discoveredModels.values()].map(m => '<fieldset class="field"><legend><label><input type="checkbox" data-bulk-id="' + esc(m.id) + '" checked> ' + esc(m.name || m.id) + '</label></legend><span class="field-hint">上下文 ' + esc(m.contextWindow ?? '未声明') + ' · 输入 ' + esc((m.input || []).join(', ') || '未声明') + '</span><div class="chip-row">' + PROTOCOLS.filter(p => group.type === 'merged' ? group.upstreams.some(u => u.enabled !== false && u.id === upstreamId && u.protocol === p) : group.routes?.[p]).map(p => '<label><input type="checkbox" data-bulk-protocol="' + p + '" data-model="' + esc(m.id) + '"' + (!m.supportedProtocols || m.supportedProtocols.includes(p) ? ' checked' : '') + '> ' + PROTOCOL_LABEL[p] + '</label>').join('') + '</div></fieldset>').join('');
+      if (area.value === draftAtStart && !area.value.trim()) sync();
+      status.textContent = '已获取 ' + form.discoveredModels.size + ' 个模型；能力与上下文随选择自动导入。';
+    } catch (error) { if (request === controller) status.textContent = '获取失败：' + error.message + '。可重试或手动填写。'; }
+    finally { if (request === controller) button.disabled = false; }
+  }
+  function sync() {
+    const manual = idsFrom(area.value).filter(id => !form.discoveredModels.has(id));
+    area.value = [...manual, ...[...panel.querySelectorAll('[data-bulk-id]:checked')].map(c => c.dataset.bulkId)].join('\n');
+    lastAutomatic = area.value;
+    for (const [id, model] of form.discoveredModels) model.supportedProtocols = [...panel.querySelectorAll('[data-bulk-protocol]:checked')].filter(c => c.dataset.model === id).map(c => c.dataset.bulkProtocol);
+  }
+  function change(e) { if (e.target === route) void fetchModels(); else if (e.target.closest('[data-bulk-catalog]')) sync(); }
+  function click(e) { if (e.target.closest('[data-catalog-fetch]')) void fetchModels(); }
+  form.addEventListener('change', change); form.addEventListener('click', click);
+  if (route) void fetchModels();
+  return () => { request?.abort(); request = null; form.removeEventListener('change', change); form.removeEventListener('click', click); };
 }

@@ -136,13 +136,14 @@ export function catalogURL(baseURL, protocol) {
   return url;
 }
 
-export function catalogHeaders(protocol, auth, key) {
+export function catalogHeaders(protocol, auth, key, route = {}) {
   const mode = auth ?? (protocol === 'google' ? 'x-goog-api-key' : protocol === 'messages' ? 'x-api-key' : 'bearer');
   const headers = { accept: 'application/json' };
   if (mode === 'bearer') headers.authorization = 'Bearer ' + key;
   else if (mode === 'x-api-key' || mode === 'x-goog-api-key') headers[mode] = key;
   else throw httpError(400, '未知的上游鉴权方式');
   if (protocol === 'messages') headers['anthropic-version'] = '2023-06-01';
+  for (const name of ['project', 'organization']) if (route[name] != null) headers['openai-' + name] = route[name];
   return headers;
 }
 
@@ -171,13 +172,13 @@ function nextPage(payload, current, initial) {
   return null;
 }
 
-export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAuth, privateKeys = [], timeoutMs = 15000, maxResponseBytes = 2 * 1024 * 1024, maxPages = 10, maxModels = 2000 } = {}) {
+export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAuth, routeContext = {}, privateKeys = [], timeoutMs = 15000, maxResponseBytes = 2 * 1024 * 1024, maxPages = 10, maxModels = 2000 } = {}) {
   const { baseURL, key, protocols } = discoveryInput(body);
   const signal = AbortSignal.timeout(timeoutMs);
   const budget = { bytes: 0, maxBytes: maxResponseBytes };
   const candidates = [];
   for (const protocol of protocols) {
-    const endpoint = catalogURL(baseURL, protocol), headers = catalogHeaders(protocol, routeAuth, key);
+    const endpoint = catalogURL(baseURL, protocol), headers = catalogHeaders(protocol, routeAuth, key, routeContext);
     if (!candidates.some(item => item.endpoint.href === endpoint.href && JSON.stringify(item.headers) === JSON.stringify(headers))) candidates.push({ endpoint, headers });
   }
   let index = 0, { endpoint, headers } = candidates[0];

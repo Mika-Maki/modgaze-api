@@ -1,4 +1,4 @@
-import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, validBilling, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
 import { render, renderLoading, renderFatal, showOffline, hideOffline } from "./router.js";
 import { updateLiveStats, updateTokenUsage } from "./views/dashboard.js";
 import { updateTokenBackups } from './views/system.js';
@@ -13,7 +13,7 @@ function formIsDirty(form) {
     return input.defaultValue !== undefined && input.value !== input.defaultValue;
   });
 }
-async function loadState({ silent = false, renderPage = true } = {}) {
+async function loadState({ silent = false, renderPage = true, preserveDrafts = false, savedForm = null } = {}) {
   const requestSequence = ++stateRequestSequence;
   const session = app.csrf;
   const superseded = () => requestSequence !== stateRequestSequence || session !== app.csrf;
@@ -43,7 +43,7 @@ async function loadState({ silent = false, renderPage = true } = {}) {
     // Capture the currently displayed drafts after the request, so edits and
     // navigation while it was in flight are respected. Match both form kind
     // and target; a removed group must not inherit another group's draft.
-    const drafts = silent ? $$('#view form[data-form]').filter(formIsDirty) : [];
+    const drafts = (silent || preserveDrafts) ? $$('#view form[data-form]').filter(form => form !== savedForm && formIsDirty(form)) : [];
     const focused = drafts.some(form => form.contains(document.activeElement)) ? document.activeElement : null;
     render();
     const replacements = new Map($$('#view form[data-form]').map(form => [formIdentity(form), form]));
@@ -177,6 +177,7 @@ async function loadTokenUsage() {
     const usage = payload.usage;
     const fields = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens', 'requests'];
     if (!usage || typeof usage.day !== 'string' || typeof usage.timeZone !== 'string' || !['today', 'total'].every(period => fields.every(field => Number.isSafeInteger(usage[period]?.[field]) && usage[period][field] >= 0))) throw new Error('Token 用量数据无效');
+    if (usage.billing !== undefined && !validBilling(usage.billing)) throw new Error('费用数据无效');
     app.tokenUsage = usage;
     return true;
   } catch (error) {

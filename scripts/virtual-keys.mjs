@@ -7,7 +7,7 @@ const exportPath = fileURLToPath(new URL('../config/virtual-keys.private.json', 
 try {
   const config = JSON.parse(await readFile(path, 'utf8'));
   for (const group of config.groups) {
-    if (!group.upstreamApiKey) {
+    if (group.type !== 'merged' && !group.upstreamApiKey) {
       if (group.apiKeys?.length !== 1) throw new Error('ambiguous');
       group.upstreamApiKey = group.apiKeys[0];
     }

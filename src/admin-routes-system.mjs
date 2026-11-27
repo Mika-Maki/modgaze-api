@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { assertLabel, findKeyEntry, friendlyError, groupById, httpError, resolvedGroupById, sanitizeSettings } from './admin-store.mjs';
 import { readJson, sendJson, sendText } from './admin-http.mjs';
-import { readBackup as readBackupFile, validateConfig } from './config.mjs';
+import { readBackup as readBackupFile, validateStartupConfig } from './config.mjs';
 import { normalizeAuditConfig } from './request-audit.mjs';
 import { normalizeRateLimits } from './rate-limit.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
+import { normalizeBillingLimits } from './billing.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -34,7 +35,7 @@ export function createSystemRoutes(context) {
       if (parts[1] === 'stats' && method === 'GET') { sendJson(res, 200, { ok: true, now: Date.now(), configRevision: store.revision, stats: metrics.snapshot() }); return true; }
       if (parts[1] === 'token-usage' && method === 'GET') {
         if (!tokenUsageStore) throw httpError(503, 'Token 统计暂不可用');
-        let keyId, tokenLimits;
+        let keyId, tokenLimits, billingLimits;
         if (url.searchParams.has('keyId') || url.searchParams.has('group')) {
           const id = url.searchParams.get('group'), shortId = url.searchParams.get('keyId');
           if (!id || !shortId) throw httpError(400, '查询 Key 用量需要 group 和 keyId');
@@ -44,9 +45,10 @@ export function createSystemRoutes(context) {
           const meta = group.virtualKeyMeta?.[shortId];
           keyId = meta?.tokenUsageId ?? createHash('sha256').update(found.resolved).digest('hex');
           tokenLimits = normalizeTokenLimits(meta?.tokenLimits);
+          billingLimits = normalizeBillingLimits(meta?.billingLimits);
         }
         const usage = await tokenUsageStore.snapshot(keyId ? { keyId } : {});
-        sendJson(res, 200, { ok: true, usage, ...(tokenLimits ? { tokenLimits } : {}) });
+        sendJson(res, 200, { ok: true, usage, ...(keyId ? { tokenLimits, billingLimits } : {}) });
         return true;
       }
       if (parts[1] === 'requests' && method === 'GET') {
@@ -118,7 +120,7 @@ export function createSystemRoutes(context) {
       }, { label: 'settings.update' });
       requestAudit.configure(result.compiled.audit);
       auditEvent('settings.update', Object.keys(body).join(','), true);
-      const restart = restartRequired({ compiled: beforeCompiled }, result, adminBefore, Number.isInteger(result.raw.adminPort) ? result.raw.adminPort : currentAdminPort());
+      const restart = restartRequired(result.before ?? { compiled: beforeCompiled }, result, adminBefore, Number.isInteger(result.raw.adminPort) ? result.raw.adminPort : currentAdminPort());
       sendJson(res, 200, { ok: true, summary: result.summary, backup: result.backup, settings: sanitizeSettings(result.raw, result.compiled, runtimeInfo()), restartRequired: restart });
       return true;
     }
@@ -128,7 +130,7 @@ export function createSystemRoutes(context) {
         const body = await readJson(req);
         const config = incomingConfig(body.config);
         let validated;
-        try { validated = validateConfig(config); }
+        try { validated = await validateStartupConfig(config, store.configPath, store.startupOptions); }
         catch (error) { const friendly = friendlyError(error); throw httpError(400, friendly.message, friendly.detail); }
         sendJson(res, 200, { ok: true, dryRun: true, summary: validated.summary, warnings: configWarnings(config, validated.compiled) });
         return true;
@@ -137,11 +139,8 @@ export function createSystemRoutes(context) {
         const body = await readJson(req);
         const config = incomingConfig(body.config);
         let validated;
-        try { validated = validateConfig(config); }
+        try { validated = await validateStartupConfig(config, store.configPath, store.startupOptions); }
         catch (error) { const friendly = friendlyError(error); throw httpError(400, friendly.message, friendly.detail); }
-        const importedAdminPort = Number.isInteger(config.adminPort) ? config.adminPort : currentAdminPort();
-        const importedRouterPort = Number.isInteger(config.port) ? config.port : 8787;
-        if (importedAdminPort === importedRouterPort) throw httpError(400, '导入配置的路由端口与管理台端口不能相同');
         const warnings = configWarnings(config, validated.compiled);
         if (body.dryRun === true) { sendJson(res, 200, { ok: true, dryRun: true, summary: validated.summary, warnings }); return true; }
         const result = await store.replace(config, { label: 'import' });
@@ -256,7 +255,8 @@ export function createSystemRoutes(context) {
         const name = parts[2];
         const result = await store.restoreBackup(name);
         auditEvent('backup.restore', name, true);
-        sendJson(res, 200, { ok: true, restoredFrom: name, summary: result.summary, backup: result.backup });
+        const restart = restartRequired(result.before, result, Number.isInteger(result.before?.raw.adminPort) ? result.before.raw.adminPort : currentAdminPort(), Number.isInteger(result.raw.adminPort) ? result.raw.adminPort : currentAdminPort());
+        sendJson(res, 200, { ok: true, restoredFrom: name, summary: result.summary, backup: result.backup, restartRequired: restart });
         return true;
       }
       if (parts.length === 3 && method === 'DELETE') {

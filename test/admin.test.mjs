@@ -11,7 +11,7 @@ const CLIENT_KEY = 'mr-client-test-key-123456';
 const UPSTREAM_KEY = 'sk-upstream-secret-123456';
 const ROTATED_KEY = 'sk-upstream-rotated-654321';
 
-async function setup(t, configure = null) {
+async function setup(t, configure = null, tokenUsageStore) {
   const dir = await mkdtemp(join(tmpdir(), 'mr-admin-test-'));
   const configPath = join(dir, 'local.json');
   const config = {
@@ -40,6 +40,7 @@ async function setup(t, configure = null) {
     adminPort: 0,
     routerPort: () => 0,
     metrics: createMetrics(),
+    tokenUsageStore,
     reload: async () => { reloads += 1; },
   });
   await new Promise((resolve, reject) => {
@@ -194,6 +195,78 @@ test('admin CRUD covers groups, upstream keys, routes, models, virtual keys and 
 
   raw = JSON.parse(await readFile(f.configPath, 'utf8'));
   assert.deepEqual(raw.groups.map(group => group.id), ['smoke']);
+});
+
+test('pricing and per-currency MR caps survive admin writes, group cloning and key rotation', async t => {
+  const totals = { total: { USD: 1, CNY: 0.2 }, today: { USD: 0, CNY: 0.2 } };
+  const lookupKeys = [];
+  const f = await setup(t, null, { async snapshot({ keyId } = {}) { lookupKeys.push(keyId); return { billing: totals }; } });
+  const login = await f.request('/api/auth/setup', { method: 'POST', body: { password: 'admin-test-password-123' }, csrf: false });
+  f.session.csrf = login.json.csrfToken;
+  const call = async (path, method, body, status = 200) => {
+    const r = await f.request('/api/' + path, { method, body });
+    assert.equal(r.status, status, r.text);
+    assert.ok(!r.text.includes(UPSTREAM_KEY));
+    return r.json;
+  };
+  const groupPath = 'groups/billed';
+  const modelPath = groupPath + '/models/one';
+  const keyPath = groupPath + '/virtual-keys';
+  const price = { currency: 'USD', inputPerMillion: 1, outputPerMillion: 4, cachedInputPerMillion: 0.1, multiplier: 0.75 };
+  const caps = { USD: 2.25, CNY: 4.5 };
+  const config = { id: 'billed', upstreamApiKey: UPSTREAM_KEY, routes: { chat: { baseURL: 'http://localhost:1' } }, models: [{ id: 'one', pricing: price }], billingLimits: caps };
+  const created = (await call('groups', 'POST', config)).group;
+  assert.deepEqual(created.models[0].pricing, price);
+  assert.deepEqual(created.virtualKeys[0].billingLimits, caps);
+  const sourceId = created.virtualKeys[0].id;
+  const newKey = (await call(keyPath, 'POST', { key: 'mr-billed-second', billingLimits: { CNY: 3 } })).group.virtualKeys[1];
+  assert.deepEqual(newKey.billingLimits, { USD: 0, CNY: 3 });
+  const cloned = (await call(groupPath + '/clone', 'POST', { id: 'billed-copy', billingLimits: { USD: 1 } })).group;
+  assert.deepEqual(cloned.models[0].pricing, price);
+  assert.notEqual(cloned.virtualKeys[0].id, sourceId);
+  assert.deepEqual(cloned.virtualKeys[0].billingLimits, { USD: 1, CNY: 0 });
+  const patchModel = async body => (await call(modelPath, 'PATCH', body)).group.models[0].pricing;
+  assert.deepEqual(await patchModel({ name: 'renamed' }), price);
+  const cnyPrice = { currency: 'CNY', inputPerMillion: 0.125, outputPerMillion: 2 };
+  assert.deepEqual(await patchModel({ pricing: cnyPrice }), cnyPrice);
+  const patchKey = async (id, body) => (await call(keyPath + '/' + id, 'PATCH', body)).group.virtualKeys.find(k => k.id === id);
+  assert.deepEqual((await patchKey(sourceId, { label: 'same caps' })).billingLimits, caps);
+  assert.deepEqual((await patchKey(sourceId, { billingLimits: { USD: 0 } })).billingLimits, { USD: 0, CNY: 4.5 });
+  const usagePath = 'token-usage?group=billed&keyId=';
+  const before = await call(usagePath + sourceId, 'GET');
+  assert.deepEqual(before.billingLimits, { USD: 0, CNY: 4.5 });
+  assert.deepEqual(before.usage.billing, totals);
+  const rotated = (await call(keyPath + '/' + sourceId + '/rotate', 'POST', {})).group.virtualKeys[0];
+  assert.notEqual(rotated.id, sourceId);
+  assert.deepEqual(rotated.billingLimits, before.billingLimits);
+  const after = await call(usagePath + rotated.id, 'GET');
+  assert.deepEqual(after.billingLimits, before.billingLimits);
+  assert.equal(lookupKeys.at(-1), lookupKeys.at(-2), 'rotated key looks up the same ledger');
+  const rawGroup = async () => JSON.parse(await readFile(f.configPath)).groups.find(g => g.id === 'billed');
+  const stored = await rawGroup();
+  assert.deepEqual(stored.models[0].pricing, cnyPrice);
+  assert.deepEqual(stored.virtualKeyMeta[rotated.id].billingLimits, { USD: 0, CNY: 4.5 });
+  const direct = (await call(groupPath + '/api-keys', 'POST', { key: 'direct-billing-test' })).group.apiKeys[0];
+  assert.equal(direct.billingLimits, undefined);
+  await call(groupPath + '/api-keys/' + direct.id, 'PATCH', { billingLimits: caps }, 400);
+  await call(groupPath + '/api-keys', 'POST', { key: 'direct-billing-test2', billingLimits: caps }, 400);
+  const saved = await readFile(f.configPath, 'utf8');
+  for (const bad of [{ ...price, currency: 'EUR' }, { ...price, multiplier: -1 }, { ...price, extra: 1 }, { currency: 'CNY' }]) {
+    await call(modelPath, 'PATCH', { pricing: bad }, 400);
+    const imported = JSON.parse(saved);
+    imported.groups[0].models[0].pricing = bad;
+    await call('config/import', 'POST', { config: imported, dryRun: true }, 400);
+  }
+  for (const bad of ['2', [], { USD: '2' }, { USD: -1 }, { EUR: 1 }]) {
+    await call(keyPath + '/' + rotated.id, 'PATCH', { billingLimits: bad }, 400);
+    await call(keyPath, 'POST', { billingLimits: bad }, 400);
+  }
+  assert.equal(await readFile(f.configPath, 'utf8'), saved, 'invalid changes do not persist');
+  assert.equal(await patchModel({ pricing: null }), null);
+  assert.deepEqual((await patchKey(rotated.id, { billingLimits: null })).billingLimits, { USD: 0, CNY: 0 });
+  const cleared = await rawGroup();
+  assert.ok(!Object.hasOwn(cleared.models[0], 'pricing'));
+  assert.ok(!Object.hasOwn(cleared.virtualKeyMeta[rotated.id], 'billingLimits'));
 });
 
 test('admin settings, validation, backups, password rotation and logout work', async t => {

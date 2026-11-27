@@ -26,11 +26,16 @@ function conversions(model) {
     if(token(o.content)) {o.content=decrypt(o.content);changed=true;}
     if(Array.isArray(o.content))for(const part of o.content)if(part?.type==='output_text' && token(part.text)) {part.text=decrypt(part.text);changed=true;}
     const visible = (typeof o.content==='string' && o.content.length>0) || (Array.isArray(o.content) && o.content.some(p=>p?.text || p?.type==='refusal')) || o.tool_calls?.length || o.function_call || o.refusal;
-    if(!visible && (supplied(o) || Object.hasOwn(o,'encrypted_content'))) {
+    // Native Responses encrypted_content is resumable protocol state, not an
+    // invitation to decrypt it. Recover legacy assistant replies only with an
+    // explicitly configured key; leave unused protocol state on the wire.
+    let recoveredContent = false;
+    if(!visible && (supplied(o) || (Object.hasOwn(o,'encrypted_content') && (!responses || model.fernetKeyEnv)))) {
       const text = supplied(o) ? read(o) : decrypt(o.encrypted_content);
+      recoveredContent = !supplied(o);
       o.content=responses ? [outputText(text)] : text;changed=true;
     }
-    for (const k of ['reply','encrypted_reply','encrypted_content']) if(Object.hasOwn(o,k)) {delete o[k];changed=true;}
+    for (const k of ['reply','encrypted_reply', ...(!responses || recoveredContent ? ['encrypted_content'] : [])]) if(Object.hasOwn(o,k)) {delete o[k];changed=true;}
     return changed;
   }
   function standard(o) {
@@ -81,30 +86,61 @@ function events(doc,protocol) {
   for(const [output_index,item] of doc.output.entries()){
     out+=emit('response.output_item.added',{output_index,item:{...item,status:'in_progress',...(Array.isArray(item.content)?{content:[]}:{})}});
     for(const [content_index,part] of (Array.isArray(item.content)?item.content:[]).entries()){
-      if(part?.type!=='output_text')continue;
-      const at={output_index,item_id:item.id,content_index};out+=emit('response.content_part.added',{...at,part:{...part,text:''}})+emit('response.output_text.delta',{...at,delta:part.text})+emit('response.output_text.done',{...at,text:part.text})+emit('response.content_part.done',{...at,part});
+      if(!['output_text','reasoning_text'].includes(part?.type))continue;
+      const at={output_index,item_id:item.id,content_index}, event='response.'+part.type;
+      out+=emit('response.content_part.added',{...at,part:{...part,text:''}})+emit(event+'.delta',{...at,delta:part.text})+emit(event+'.done',{...at,text:part.text})+emit('response.content_part.done',{...at,part});
     }
     out+=emit('response.output_item.done',{output_index,item});
   }
-  return out+emit('response.completed',{response:doc});
+  // Legacy snapshots without a status are treated as completed. Never turn
+  // an explicit nonterminal or unrecognized status into a successful finish.
+  const status=doc.status ?? 'completed';
+  if(!['completed','failed','incomplete','cancelled','queued','in_progress'].includes(status))return out;
+  return out+emit('response.'+status,{response:doc});
 }
-export function replyCompatibility({protocol,model,contentType,streamRequested}) {
+export function replyCompatibility({protocol,model,contentType,streamRequested,onWrappedId}) {
   const media=contentType.split(';')[0].trim().toLowerCase(),sse=media==='text/event-stream',plain=media==='text/plain';
   if(!sse && !plain && !/^application\/(?:[a-z0-9.+-]+\+)?json$/.test(media))return null;
   const stream=sse || streamRequested, convert=conversions(model), decoder=new StringDecoder('utf8');
   let pieces=[], current=false, afterCR=false, initial=true, pending=null, native=false, ended=false;
+  function wrapped(o,text) {
+    const doc=makeDoc(protocol,model,o,text);
+    if(protocol==='responses' && object(o) && !Object.hasOwn(o,'role') && (!Object.hasOwn(o,'object') || o.object==='response') && (!Object.hasOwn(o,'type') || ['reply','assistant.reply','reply.done'].includes(o.type)) && /^[a-zA-Z0-9_-]{1,256}$/.test(typeof o.id==='string'?o.id:'')) onWrappedId?.(o.id);
+    return doc;
+  }
   function document(source){
     const o=plain ? source : JSON.parse(source);
     if(object(o) && (Array.isArray(o.choices)||Array.isArray(o.output))) {const changed=convert.standard(o);return stream?events(o,protocol):changed?JSON.stringify(o):source;}
-    if(typeof o==='string' || (eligible(o) && supplied(o))){const doc=makeDoc(protocol,model,o,typeof o==='string'?convert.publicString(o):convert.read(o));return stream?events(doc,protocol):JSON.stringify(doc);}
+    if(typeof o==='string' || (eligible(o) && supplied(o))){const doc=wrapped(o,typeof o==='string'?convert.publicString(o):convert.read(o));return stream?events(doc,protocol):JSON.stringify(doc);}
     return stream?data(o):source;
   }
-  function finalize(){if(!pending || native || ended)return '';ended=true;if (wrappedFragments.length && !supplied(pending)) {const value=wrappedFragments.join(''); if (!encryptedFragments && value.startsWith('gAAAAA') && !token(value)) throw invalid(); pending[encryptedFragments?'encrypted_reply':'reply']=value;}const doc=makeDoc(protocol,model,pending,convert.read(pending));return events(doc,protocol);}
+  function finalize(){if(!pending || native || ended)return '';ended=true;if (wrappedFragments.length && !supplied(pending)) {const value=wrappedFragments.join(''); if (!encryptedFragments && value.startsWith('gAAAAA') && !token(value)) throw invalid(); pending[encryptedFragments?'encrypted_reply':'reply']=value;}const doc=wrapped(pending,convert.read(pending));return events(doc,protocol);}
   // A token prefix can straddle delta events. Hold candidates until the next
   // fragment rules the prefix out or the reply closes; never emit ciphertext.
   const held = new Map();
   let wrappedFragments = [], encryptedFragments = false;
+  // Reserve each Chat candidate's place on the wire, including any tool or
+  // usage frames between fragments. Only its content may change on release.
+  const chatHeld = new Map(), queued = [];
+  function releaseChat(key) {
+    const state=chatHeld.get(key);
+    if(!state)return;
+    const value=state.frames.map(f=>f.content).join('');
+    if(value.startsWith('gAAAAA') && !token(value))throw invalid();
+    const encrypted=token(value), text=encrypted?convert.publicString(value):value;
+    for(const [i,f] of state.frames.entries())f.wire=encrypted?f.render(i===0?text:''):f.source;
+    chatHeld.delete(key);
+  }
+  function ordered(wire) {
+    if(!queued.length)return wire;
+    if(wire)queued.push({wire});
+    let count=0, result='';
+    while(count<queued.length && queued[count].wire!==null)result+=queued[count++].wire;
+    if(count)queued.splice(0,count);
+    return result;
+  }
   function releaseHeld() {
+    for(const key of chatHeld.keys())releaseChat(key);
     let result = '';
     for (const {fragments, emit} of held.values()) {
       const value=fragments.join('');
@@ -141,10 +177,19 @@ export function replyCompatibility({protocol,model,contentType,streamRequested})
       if(result!==null){native=true;return result;}
     }
     if(Array.isArray(o?.choices) && o.choices.length===1 && typeof o.choices[0]?.delta?.content==='string') {
-      const c=o.choices[0];const result=holdDelta('c:'+String(c.index??0),c.delta.content,value=>rewrite({...o,choices:[{...c,delta:{...c.delta,content:value}}]}));
-      if(result!==null){native=true;return result;}
-    } else if(Array.isArray(o?.choices) && o.choices.some(c=>typeof c?.delta?.content==='string' && (held.has('c:'+String(c.index??0)) || c.delta.content.startsWith('gAAAAA') || (c.delta.content && 'gAAAAA'.startsWith(c.delta.content))))) throw invalid();
-    const leading=(o?.type==='response.output_text.done' || o?.type==='response.completed' || o?.choices?.some?.(c=>c?.finish_reason))?releaseHeld():'';
+      const c=o.choices[0], key=c.index??0, content=c.delta.content;
+      let state=chatHeld.get(key);
+      if(state || (content && ('gAAAAA'.startsWith(content) || content.startsWith('gAAAAA')))) {
+        if(!state){state={probe:'',frames:[]};chatHeld.set(key,state);}
+        const slot={source,content,wire:null,render:value=>rewrite({...o,choices:[{...c,delta:{...c.delta,content:value}}]})};
+        queued.push(slot);state.frames.push(slot);
+        if(state.probe.length<6)state.probe=(state.probe+content).slice(0,6);
+        if(c.finish_reason || !'gAAAAA'.startsWith(state.probe))releaseChat(key);
+        native=true;return '';
+      }
+    } else if(Array.isArray(o?.choices) && o.choices.some(c=>typeof c?.delta?.content==='string' && (chatHeld.has(c.index??0) || c.delta.content.startsWith('gAAAAA') || (c.delta.content && 'gAAAAA'.startsWith(c.delta.content))))) throw invalid();
+    if(Array.isArray(o?.choices))for(const c of o.choices)if(c?.finish_reason)releaseChat(c.index??0);
+    const leading=(o?.type==='response.output_text.done' || o?.type==='response.completed')?releaseHeld():'';
     if(eligible(o)&&supplied(o)&&names.every(n=>replyTypes.has(n)||n==='message')) {if(!ended)pending=o;return '';}
     if(pending&&!native && object(o) && Object.keys(o).every(k=>k==='usage') && object(o.usage)){pending.usage=o.usage;return '';}
     if(!object(o))return source;
@@ -167,11 +212,11 @@ export function replyCompatibility({protocol,model,contentType,streamRequested})
     for(let i=start;i<text.length;i++){if(text[i]!=='\r'&&text[i]!=='\n')continue;const blank=i===start&&!current;
       const split=text[i]==='\r'&&i+1===text.length;if(text[i]==='\r'&&text[i+1]==='\n')i++;
       pieces.push(text.slice(start,i+1));start=i+1;current=false;
-      if(blank){const src=pieces.join('');pieces=[];const result=frame(src);if(result)self.push(result);if(split)afterCR=result===src?'retained':'skip';}
+      if(blank){const src=pieces.join('');pieces=[];const result=ordered(frame(src));if(result)self.push(result);if(split)afterCR=result===src?'retained':'skip';}
       else if(split)afterCR='line';
     }
     if(start<text.length){pieces.push(text.slice(start));current=true;}
-    if(final){if(pieces.length)self.push(frame(pieces.join('')));const last=releaseHeld()+finalize();if(last)self.push(last);}
+    if(final){if(pieces.length)self.push(ordered(frame(pieces.join(''))));const last=ordered(releaseHeld()+finalize());if(last)self.push(last);}
   }
   return {contentType:stream?'text/event-stream':'application/json', transform:new Transform({transform(c,e,cb){try{accept(this,decoder.write(c),false);cb();}catch{cb(invalid());}},flush(cb){try{accept(this,decoder.end(),true);cb();}catch{cb(invalid());}}})};
 }

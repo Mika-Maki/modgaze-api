@@ -291,6 +291,17 @@ export async function createAdmin(options = {}) {
     const previous = before?.compiled ?? initialSnapshot.compiled;
     if (previous.host !== after.compiled.host || previous.port !== after.compiled.port) fields.push('路由监听地址');
     if (adminBefore !== adminAfter) fields.push('管理台端口');
+    const oldRaw = before?.raw ?? initialSnapshot.raw;
+    const nextRaw = after.raw;
+    for (const [key, label, fallback] of [
+      ['adminHost', '管理台监听地址', '127.0.0.1'],
+      ['https', '路由 HTTPS 配置', false],
+      ['adminHttps', '管理台 HTTPS 配置', false],
+      ['adminAllowedHosts', '管理台 Host 白名单', []],
+      ['adminPublicOrigin', '管理台代理来源', null],
+    ]) {
+      if (JSON.stringify(oldRaw[key] ?? fallback) !== JSON.stringify(nextRaw[key] ?? fallback)) fields.push(label);
+    }
     return fields;
   }
 
@@ -298,7 +309,7 @@ export async function createAdmin(options = {}) {
     const warnings = [];
     for (const group of raw.groups ?? []) {
       if (group.enabled === false) warnings.push('分组 ' + group.id + ' 当前处于禁用状态，不会接受客户端请求');
-      if (!(group.virtualApiKeys?.length) && group.apiKeys?.length) warnings.push('分组 ' + group.id + ' 仅使用直通 Key，客户端需要发送真实上游 Key');
+      if (group.type !== 'merged' && !(group.virtualApiKeys?.length) && group.apiKeys?.length) warnings.push('分组 ' + group.id + ' 仅使用直通 Key，客户端需要发送真实上游 Key');
     }
     if (compiled.host !== '127.0.0.1' && compiled.host !== 'localhost') warnings.push('路由监听地址不是回环地址，请确认防火墙与访问控制');
     if (raw.accessLog === true) warnings.push('访问日志已开启；日志只记录请求 ID、方法、协议、状态和耗时');
@@ -322,6 +333,7 @@ export async function createAdmin(options = {}) {
       const maskList = list => Array.isArray(list) ? list.map(entry => (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) ? entry : '__REDACTED__') : list;
       if (group.virtualApiKeys) group.virtualApiKeys = maskList(group.virtualApiKeys);
       if (group.apiKeys) group.apiKeys = maskList(group.apiKeys);
+      for (const upstream of group.upstreams ?? []) if (upstream.apiKeys) upstream.apiKeys = maskList(upstream.apiKeys);
       if (typeof group.upstreamApiKey === 'string') group.upstreamApiKey = '__REDACTED__';
       for (const route of Object.values(group.routes ?? {})) if (typeof route?.upstreamApiKey === 'string') route.upstreamApiKey = '__REDACTED__';
       for (const model of group.models ?? []) {

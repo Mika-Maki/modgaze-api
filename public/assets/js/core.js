@@ -125,6 +125,19 @@ const routerBase = () => {
   return 'http://127.0.0.1:' + port;
 };
 const routerV1 = () => routerBase() + '/v1';
+function canCreateVirtualKey(group) {
+  if (group.type === 'merged' || group.upstreamKey) return true;
+  const keyedRoutes = routes => Object.values(routes || {}).every(route => Boolean(route.key));
+  return keyedRoutes(group.routes) && (group.models || []).every(model => keyedRoutes(model.routes));
+}
+function hasActiveAccessKey(group) {
+  return group.apiKeys.length > 0 || group.virtualKeys.some(key => !key.expiresAt || Date.parse(key.expiresAt) > Date.now());
+}
+function directKeyHint(group) {
+  return group?.type === 'merged'
+    ? '此 Key 用于分组鉴权。转发时使用所选共享上游的凭证。'
+    : '转发时优先使用路由或分组的上游 Key，缺少时使用客户端提供的这个 Key。';
+}
 const findGroup = id => (app.data?.groups || []).find(group => group.id === id);
 const findKey = id => {
   for (const group of app.data?.groups || []) {
@@ -150,6 +163,21 @@ function renderGroupTokenLine(id) {
 function tokenUsageCards(usage) {
   return [['today', 'DayToken', '今日'], ['total', 'TotalToken', '累计']].map(([period, label, description]) =>
     '<div class="token-usage-card"><span class="token-usage-label">' + label + ' <small>' + description + '</small></span><strong>' + groupTokenAmount(usage, period, 'totalTokens') + '</strong><div class="token-usage-breakdown"><span>In <b>' + groupTokenAmount(usage, period, 'inputTokens') + '</b></span><span>Out <b>' + groupTokenAmount(usage, period, 'outputTokens') + '</b></span><span>Cached <b>' + groupTokenAmount(usage, period, 'cachedTokens') + '</b></span></div></div>'
+  ).join('');
+}
+const moneyFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 9 });
+function billingAmount(value) {
+  return Number.isFinite(value) && value >= 0 ? moneyFormat.format(value) : '—';
+}
+function validBilling(billing) {
+  return ['today', 'total'].every(period => ['USD', 'CNY'].every(currency => {
+    const value = billing?.[period]?.[currency];
+    return Number.isFinite(value) && value >= 0;
+  }));
+}
+function billingCards(billing) {
+  return [['today', '今日'], ['total', '累计']].map(([period, label]) =>
+    '<div class="token-usage-card"><span class="token-usage-label">' + label + '已结算费用</span><div class="token-usage-breakdown">' + ['USD', 'CNY'].map(currency => '<span>' + currency + ' <b>' + billingAmount(billing?.[period]?.[currency]) + '</b></span>').join('') + '</div></div>'
   ).join('');
 }
 function renderGroupTokenUsage(id) {
@@ -196,6 +224,31 @@ function retryAfterSeconds(raw) {
   if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(text)) return null;
   const timestamp = Date.parse(text);
   return Number.isFinite(timestamp) ? Math.max(0, (timestamp - Date.now()) / 1000) : null;
+}
+function readableError(error) {
+  if (typeof error === 'string') return error;
+  const parts = [error?.message || '操作失败'];
+  const detail = error?.detail;
+  if (typeof detail === 'string' && detail !== parts[0]) parts.push(detail);
+  else if (detail && typeof detail === 'object') parts.push(JSON.stringify(detail, null, 2));
+  if (error?.status === 429) parts.push('请求较频繁，请在 ' + (error.retryAfter ?? 4) + ' 秒后重试。');
+  else if (error?.network) parts.push('请检查管理服务连接，恢复后重试。当前输入已保留。');
+  else if (error?.status === 403) parts.push('请检查当前操作权限。');
+  return parts.join('\n');
+}
+function parseEditableJson(text, label = '配置', field) {
+  try { return JSON.parse(text); }
+  catch (cause) {
+    const position = /position (\d+)/i.exec(cause.message);
+    const token = /Unexpected token '([^']+)'/.exec(cause.message)?.[1];
+    const uniqueTokenOffset = token && text.indexOf(token) === text.lastIndexOf(token) ? text.indexOf(token) : null;
+    const offset = position ? Number(position[1]) : /end of JSON/i.test(cause.message) ? text.length : uniqueTokenOffset;
+    const location = offset === null ? /line \d+ column \d+/i.exec(cause.message)?.[0] : '第 ' + text.slice(0, offset).split('\n').length + ' 行，第 ' + (offset - text.lastIndexOf('\n', offset - 1)) + ' 列';
+    const error = new Error(label + ' JSON 格式有误' + (location ? '（' + location + '）' : '') + '，请检查逗号、引号与括号。');
+    error.field = field;
+    error.offset = offset;
+    throw error;
+  }
 }
 async function api(path, { method = 'GET', body, csrf = true, signal } = {}) {
   const session = app.csrf;
@@ -264,7 +317,12 @@ function updateChrome() {
   const data = app.data;
   const route = app.route;
   const active = route.name === 'group' ? 'groups' : route.name;
-  $$('[data-nav]').forEach(item => item.classList.toggle('active', item.dataset.nav === active));
+  $$('[data-nav]').forEach(item => {
+    const current = item.dataset.nav === active;
+    item.classList.toggle('active', current);
+    if (current) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
   const crumbs = $('#crumbs');
   if (crumbs) {
     const parts = [];
@@ -290,6 +348,13 @@ function updateChrome() {
   const version = $('#sidebar-version');
   if (version) version.textContent = 'v' + (data?.version || '1.0.0');
   $$('[data-app-version]').forEach(function (node) { node.textContent = 'v' + (data?.version || '1.0.0'); });
+  const railHealth = $('#rail-health');
+  if (railHealth) {
+    const healthy = Boolean(data?.service?.running) && !app.offline;
+    railHealth.classList.toggle("bad", !healthy);
+    const label = railHealth.querySelector('span');
+    if (label) label.textContent = app.offline ? 'RETRY' : healthy ? 'ONLINE' : 'OFFLINE';
+  }
   const endpoint = $('#endpoint-chip .endpoint-text');
   if (endpoint) endpoint.textContent = '127.0.0.1:' + (data?.runtime?.routerPort ?? data?.settings?.port ?? 8787);
   applyTheme(app.theme);
@@ -325,6 +390,7 @@ function dismissToast(node) {
 
 function openModal(options) {
   closeModal();
+  const opener = document.activeElement;
   const root = $('#modal-root');
   const size = options.size ? ' ' + options.size : '';
   const head = options.bare ? '' : '<div class="modal-head"><div>' + (options.showIcon === false ? '' : '<div class="modal-icon ' + (options.danger ? 'danger' : '') + '">' + icon(options.icon || 'spark') + '</div>') + '<h2 class="modal-title" id="modal-title">' + esc(options.title || '') + '</h2>' + (options.subtitle ? '<p class="modal-sub">' + esc(options.subtitle) + '</p>' : '') + '</div><button class="icon-btn modal-close" data-action="close-modal" aria-label="关闭">' + icon('close') + '</button></div>';
@@ -333,12 +399,13 @@ function openModal(options) {
     '<div class="modal-body' + (options.bare ? ' modal-body-bare' : '') + '">' + (options.body || '') + '</div>' + (options.footer ? '<div class="modal-foot">' + options.footer + '</div>' : '') + '</div>';
   root.classList.add('open');
   document.body.classList.add('modal-open');
-  app.modal = { onClose: options.onClose || null };
+  app.modal = { onClose: options.onClose || null, opener };
   const modal = root.querySelector('.modal');
   if (options.onMount) options.onMount(modal);
   setTimeout(function () {
-    const target = modal.querySelector('[autofocus], input:not([type=hidden]), select, textarea, button');
-    if (target) target.focus();
+    if (!modal.isConnected) return;
+    const target = modal.querySelector('[autofocus]') || modal.querySelector('input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])') || modal.querySelector('button');
+    target?.focus();
   }, 30);
 }
 function closeModal() {
@@ -350,6 +417,7 @@ function closeModal() {
   root.classList.remove('open');
   root.innerHTML = '';
   document.body.classList.remove('modal-open');
+  if (current?.opener?.isConnected) current.opener.focus({ preventScroll: true });
   if (current && current.onClose) current.onClose();
 }
 
@@ -454,4 +522,4 @@ function applyKeyReveals() {
 }
 
 
-export { ADMIN_RATE_LIMIT_DEFAULTS, formatRateLimit, rateLimitField, groupRateLimitFields, retryAfterSeconds, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, tokenUsageCards, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals };
+export { canCreateVirtualKey, hasActiveAccessKey, directKeyHint, readableError, parseEditableJson, billingAmount, billingCards, validBilling, ADMIN_RATE_LIMIT_DEFAULTS, formatRateLimit, rateLimitField, groupRateLimitFields, retryAfterSeconds, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, tokenUsageCards, groupTokenUsageFor, renderGroupTokenLine, renderGroupTokenUsage, updateGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals };

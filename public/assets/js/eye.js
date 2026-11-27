@@ -12,74 +12,13 @@ const LID_TOP_RIGHT = 'M 946 305 C 816 184 650 104 470 116';
 const LID_BOTTOM_LEFT = 'M 54 312 C 166 436 320 516 492 508';
 const LID_BOTTOM_RIGHT = 'M 946 305 C 824 426 666 500 492 508';
 let eyeBound = false;
+let eyeController = null;
 let pointerFrame = 0;
 let pendingPointer = null;
 
 function noise(index, salt = 0) {
   const value = Math.sin(index * 127.1 + salt * 311.7) * 43758.5453123;
   return value - Math.floor(value);
-}
-
-function buildFibers(prefix) {
-  const rows = [];
-  for (let index = 0; index < 168; index += 1) {
-    const jitter = (noise(index, 1) - 0.5) * 0.03;
-    const angle = (index / 168) * TAU + jitter;
-    const inner = 56 + noise(index, 2) * 20;
-    const outer = 133 + noise(index, 3) * 32;
-    const x1 = EYE.x + Math.cos(angle) * inner;
-    const y1 = EYE.y + Math.sin(angle) * inner;
-    const x2 = EYE.x + Math.cos(angle) * outer;
-    const y2 = EYE.y + Math.sin(angle) * outer;
-    const warm = noise(index, 4);
-    const color = warm > 0.83 ? '#eac287' : warm > 0.42 ? '#a9582a' : '#5b2112';
-    const opacity = 0.1 + noise(index, 5) * 0.36;
-    const width = 0.45 + noise(index, 6) * 1.55;
-    rows.push({ index, markup: '<line x1="' + x1.toFixed(2) + '" y1="' + y1.toFixed(2) + '" x2="' + x2.toFixed(2) + '" y2="' + y2.toFixed(2) + '" stroke="' + color + '" stroke-width="' + width.toFixed(2) + '" stroke-linecap="round" opacity="' + opacity.toFixed(2) + '"/>' });
-  }
-  return rows;
-}
-
-function fiberLayers(prefix) {
-  // The same fiber geometry, split into six growing shells for the build pass.
-  const rows = buildFibers(prefix);
-  const shells = 6;
-  const groups = Array.from({ length: shells }, function () { return []; });
-  rows.forEach(function (row) { groups[row.index % shells].push(row.markup); });
-  return groups.map(function (group, index) {
-    return '<g class="cv-fiber" style="--cv-shell:' + index + '">' + group.join('') + '</g>';
-  }).join('');
-}
-
-function buildCrypts() {
-  const rows = [];
-  for (let index = 0; index < 34; index += 1) {
-    const angle = noise(index, 11) * TAU;
-    const radius = 92 + noise(index, 12) * 66;
-    const length = 8 + noise(index, 13) * 28;
-    const bow = (noise(index, 14) - 0.5) * 18;
-    const x = EYE.x + Math.cos(angle) * radius;
-    const y = EYE.y + Math.sin(angle) * radius;
-    const x2 = EYE.x + Math.cos(angle + length / radius) * radius;
-    const y2 = EYE.y + Math.sin(angle + length / radius) * radius;
-    const mx = (x + x2) / 2 + Math.cos(angle + Math.PI / 2) * bow;
-    const my = (y + y2) / 2 + Math.sin(angle + Math.PI / 2) * bow;
-    rows.push('<path d="M ' + x.toFixed(1) + ' ' + y.toFixed(1) + ' Q ' + mx.toFixed(1) + ' ' + my.toFixed(1) + ' ' + x2.toFixed(1) + ' ' + y2.toFixed(1) + '" fill="none" stroke="' + (noise(index, 15) > 0.5 ? '#8e3d1e' : '#44140d') + '" stroke-width="' + (1.2 + noise(index, 16) * 3.1).toFixed(2) + '" stroke-linecap="round" opacity="' + (0.22 + noise(index, 17) * 0.32).toFixed(2) + '"/>');
-  }
-  return rows.join('');
-}
-
-function buildFlecks() {
-  const rows = [];
-  for (let index = 0; index < 42; index += 1) {
-    const angle = noise(index, 61) * TAU;
-    const radius = 68 + noise(index, 62) * 88;
-    const x = EYE.x + Math.cos(angle) * radius;
-    const y = EYE.y + Math.sin(angle) * radius;
-    const size = 0.5 + noise(index, 63) * 1.8;
-    rows.push('<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + size.toFixed(2) + '" fill="' + (noise(index, 64) > 0.5 ? '#ffe6b0' : '#e7a25f') + '" opacity="' + (0.16 + noise(index, 65) * 0.42).toFixed(2) + '"/>');
-  }
-  return rows.join('');
 }
 
 function buildCollarette() {
@@ -102,43 +41,6 @@ function buildPupil() {
     points.push((EYE.x + Math.cos(angle) * radius).toFixed(1) + ' ' + (EYE.y + Math.sin(angle) * radius).toFixed(1));
   }
   return 'M ' + points.join(' L ') + ' Z';
-}
-
-function buildVeinPaths(prefix) {
-  const rows = [];
-  for (const side of [-1, 1]) {
-    for (let index = 0; index < 17; index += 1) {
-      const edgeX = side < 0 ? 46 + noise(index, 41) * 44 : 954 - noise(index, 41) * 44;
-      const edgeY = 284 + (noise(index, 42) - 0.5) * 124;
-      const reach = 110 + noise(index, 43) * 105;
-      const x2 = EYE.x + side * reach + (noise(index, 44) - 0.5) * 48;
-      const y2 = EYE.y + (noise(index, 45) - 0.5) * 132;
-      const c1x = edgeX - side * (38 + noise(index, 46) * 78);
-      const c1y = edgeY + (noise(index, 47) - 0.5) * 74;
-      const c2x = x2 + side * (20 + noise(index, 48) * 66);
-      const c2y = y2 + (noise(index, 49) - 0.5) * 58;
-      const opacity = 0.25 + noise(index, 50) * 0.34;
-      const width = 0.6 + noise(index, 51) * 1.8;
-      const path = 'M ' + edgeX.toFixed(1) + ' ' + edgeY.toFixed(1) + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1) + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1) + ', ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
-      rows.push('<path d="' + path + '" fill="none" stroke="url(#' + prefix + '-vein)" stroke-width="' + width.toFixed(2) + '" stroke-linecap="round" opacity="' + opacity.toFixed(2) + '"/>');
-      if (index % 3 === 0) {
-        const branchX = edgeX + (x2 - edgeX) * 0.55;
-        const branchY = edgeY + (y2 - edgeY) * 0.55;
-        rows.push('<path d="M ' + branchX.toFixed(1) + ' ' + branchY.toFixed(1) + ' q ' + (side * (10 + noise(index, 52) * 22)).toFixed(1) + ' ' + ((noise(index, 53) - 0.5) * 30).toFixed(1) + ' ' + (side * (24 + noise(index, 54) * 30)).toFixed(1) + ' ' + ((noise(index, 55) - 0.5) * 40).toFixed(1) + '" fill="none" stroke="url(#' + prefix + '-vein)" stroke-width="0.7" stroke-linecap="round" opacity="' + (opacity * 0.62).toFixed(2) + '"/>');
-      }
-    }
-  }
-  return rows;
-}
-
-function buildVeinLayers(prefix) {
-  const rows = buildVeinPaths(prefix);
-  const layers = 3;
-  const groups = Array.from({ length: layers }, function () { return []; });
-  rows.forEach(function (markup, index) { groups[index % layers].push(markup); });
-  return groups.map(function (group, index) {
-    return '<g class="cv-vein" style="--cv-layer:' + index + '">' + group.join('') + '</g>';
-  }).join('');
 }
 
 function initMarkup(id) {
@@ -168,200 +70,78 @@ function initMarkup(id) {
   '</g>';
 }
 
+// One bounded entry: repeated overview renders reuse the dense SVG geometry.
+let lastEyeKey = '';
+let lastEyeMarkup = '';
 function eyeMarkup(prefix = 'core', options = {}) {
+  const cacheKey = JSON.stringify([prefix, options.init !== false]);
+  if (cacheKey === lastEyeKey) return lastEyeMarkup;
   const id = value => prefix + '-' + value;
   const build = options.init !== false;
-  const pupilPath = buildPupil();
-  return '<svg class="abyss-eye' + (build ? ' abyss-eye--built' : ' abyss-eye--final') + '" viewBox="0 0 1000 620" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">' +
-    '<defs>' +
-      '<radialGradient id="' + id('aura') + '" cx="50%" cy="50%" r="50%">' +
-        '<stop offset="0" stop-color="#c9753e" stop-opacity=".35"/>' +
-        '<stop offset=".42" stop-color="#7c2219" stop-opacity=".2"/>' +
-        '<stop offset=".76" stop-color="#30080a" stop-opacity=".1"/>' +
-        '<stop offset="1" stop-color="#0a0203" stop-opacity="0"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('socket') + '" cx="50%" cy="52%" r="54%">' +
-        '<stop offset="0" stop-color="#5f1715" stop-opacity=".8"/>' +
-        '<stop offset=".55" stop-color="#2b080b" stop-opacity=".62"/>' +
-        '<stop offset="1" stop-color="#070203" stop-opacity="0"/>' +
-      '</radialGradient>' +
-      '<linearGradient id="' + id('lid-top') + '" x1="0" y1="0" x2="0" y2="1">' +
-        '<stop offset="0" stop-color="#050102" stop-opacity="0"/>' +
-        '<stop offset=".43" stop-color="#160507" stop-opacity=".66"/>' +
-        '<stop offset=".83" stop-color="#3b0d0e" stop-opacity=".94"/>' +
-        '<stop offset="1" stop-color="#591a17"/>' +
-      '</linearGradient>' +
-      '<linearGradient id="' + id('lid-bottom') + '" x1="0" y1="1" x2="0" y2="0">' +
-        '<stop offset="0" stop-color="#040102" stop-opacity="0"/>' +
-        '<stop offset=".44" stop-color="#180507" stop-opacity=".7"/>' +
-        '<stop offset=".82" stop-color="#421012" stop-opacity=".94"/>' +
-        '<stop offset="1" stop-color="#68231e"/>' +
-      '</linearGradient>' +
-      '<linearGradient id="' + id('lid-edge') + '" x1="0" y1="0" x2="1" y2="0">' +
-        '<stop offset="0" stop-color="#240709"/>' +
-        '<stop offset=".26" stop-color="#7c2b20"/>' +
-        '<stop offset=".52" stop-color="#ba6240"/>' +
-        '<stop offset=".78" stop-color="#5b1715"/>' +
-        '<stop offset="1" stop-color="#1b0507"/>' +
-      '</linearGradient>' +
-      '<radialGradient id="' + id('sclera') + '" cx="46%" cy="40%" r="74%">' +
-        '<stop offset="0" stop-color="#f0ddc8"/>' +
-        '<stop offset=".25" stop-color="#e2cab4"/>' +
-        '<stop offset=".55" stop-color="#cba58f"/>' +
-        '<stop offset=".8" stop-color="#a86e66"/>' +
-        '<stop offset="1" stop-color="#6f3937"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('sclera-bloom') + '" cx="50%" cy="50%" r="50%">' +
-        '<stop offset="0" stop-color="#d48659" stop-opacity=".3"/>' +
-        '<stop offset=".42" stop-color="#9a3f2f" stop-opacity=".14"/>' +
-        '<stop offset="1" stop-color="#551411" stop-opacity="0"/>' +
-      '</radialGradient>' +
-      '<linearGradient id="' + id('vein') + '" x1="0" y1="0" x2="1" y2="0">' +
-        '<stop offset="0" stop-color="#5b181a"/>' +
-        '<stop offset=".55" stop-color="#a84a3e"/>' +
-        '<stop offset="1" stop-color="#7a2a22"/>' +
-      '</linearGradient>' +
-      '<radialGradient id="' + id('cold') + '" cx="50%" cy="50%" r="50%">' +
-        '<stop offset="0" stop-color="#b8e1db" stop-opacity=".28"/>' +
-        '<stop offset=".55" stop-color="#6c9fa1" stop-opacity=".08"/>' +
-        '<stop offset="1" stop-color="#326263" stop-opacity="0"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('caruncle') + '" cx="40%" cy="40%" r="70%">' +
-        '<stop offset="0" stop-color="#d68a78" stop-opacity=".6"/>' +
-        '<stop offset="1" stop-color="#6e2725" stop-opacity=".08"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('iris') + '" cx="48%" cy="46%" r="54%">' +
-        '<stop offset="0" stop-color="#f7ddb0"/>' +
-        '<stop offset=".14" stop-color="#e4b878"/>' +
-        '<stop offset=".31" stop-color="#ce8b4b"/>' +
-        '<stop offset=".52" stop-color="#9c4c27"/>' +
-        '<stop offset=".72" stop-color="#642311"/>' +
-        '<stop offset=".9" stop-color="#35100c"/>' +
-        '<stop offset="1" stop-color="#170607"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('iris-depth') + '" cx="50%" cy="48%" r="50%">' +
-        '<stop offset="0" stop-color="#f5cf95" stop-opacity=".08"/>' +
-        '<stop offset=".55" stop-color="#9b4a25" stop-opacity="0"/>' +
-        '<stop offset=".86" stop-color="#3c100d" stop-opacity=".28"/>' +
-        '<stop offset="1" stop-color="#0c0304" stop-opacity=".85"/>' +
-      '</radialGradient>' +
-      '<radialGradient id="' + id('pupil') + '" cx="46%" cy="42%" r="54%">' +
-        '<stop offset="0" stop-color="#010102"/>' +
-        '<stop offset=".68" stop-color="#030203"/>' +
-        '<stop offset=".9" stop-color="#100406"/>' +
-        '<stop offset="1" stop-color="#230b0b"/>' +
-      '</radialGradient>' +
-      '<linearGradient id="' + id('glint') + '" x1="0" y1="0" x2="1" y2="1">' +
-        '<stop offset="0" stop-color="#fff9ee" stop-opacity=".9"/>' +
-        '<stop offset=".5" stop-color="#ffe1b5" stop-opacity=".42"/>' +
-        '<stop offset="1" stop-color="#f3b37c" stop-opacity="0"/>' +
-      '</linearGradient>' +
-      '<linearGradient id="' + id('scan') + '" x1="0" y1="0" x2="0" y2="1">' +
-        '<stop offset="0" stop-color="#ffb545" stop-opacity="0"/>' +
-        '<stop offset=".38" stop-color="#ffcf86" stop-opacity=".28"/>' +
-        '<stop offset=".56" stop-color="#ffe6bd" stop-opacity=".44"/>' +
-        '<stop offset=".74" stop-color="#ffb545" stop-opacity=".2"/>' +
-        '<stop offset="1" stop-color="#ffb545" stop-opacity="0"/>' +
-      '</linearGradient>' +
-      '<clipPath id="' + id('eye-clip') + '">' +
-        '<path d="' + EYE_PATH + '"/>' +
-      '</clipPath>' +
-      '<clipPath id="' + id('iris-clip') + '">' +
-        '<circle cx="' + EYE.x + '" cy="' + EYE.y + '" r="' + (EYE.iris + 5) + '"/>' +
-      '</clipPath>' +
-      '<filter id="' + id('soft') + '" x="-50%" y="-50%" width="200%" height="200%">' +
-        '<feGaussianBlur stdDeviation="20"/>' +
-      '</filter>' +
-      '<filter id="' + id('soft-small') + '" x="-30%" y="-30%" width="160%" height="160%">' +
-        '<feGaussianBlur stdDeviation="6"/>' +
-      '</filter>' +
-      '<filter id="' + id('iris-rough') + '" x="-20%" y="-20%" width="140%" height="140%">' +
-        '<feTurbulence type="fractalNoise" baseFrequency="0.014 0.075" numOctaves="4" seed="19" result="grain"/>' +
-        '<feDisplacementMap in="SourceGraphic" in2="grain" scale="7" xChannelSelector="R" yChannelSelector="G"/>' +
-      '</filter>' +
-    '</defs>' +
-    '<g class="eye-aura">' +
-      '<ellipse cx="500" cy="308" rx="445" ry="262" fill="url(#' + id('aura') + ')" filter="url(#' + id('soft') + ')"/>' +
-      '<ellipse cx="500" cy="308" rx="356" ry="214" fill="url(#' + id('socket') + ')" opacity=".68" filter="url(#' + id('soft') + ')"/>' +
-    '</g>' +
-    '<g class="eye-tissue">' +
-      '<path d="M 54 312 C 168 194 312 126 470 116 C 650 104 816 184 946 305 L 1000 0 L 0 0 Z" fill="url(#' + id('lid-top') + ')"/>' +
-      '<path d="M 54 312 C 166 436 320 516 492 508 C 666 500 824 426 946 305 L 1000 620 L 0 620 Z" fill="url(#' + id('lid-bottom') + ')"/>' +
-      '<path d="M 54 312 C 168 194 312 126 470 116 C 650 104 816 184 946 305" fill="none" stroke="url(#' + id('lid-edge') + ')" stroke-width="21" filter="url(#' + id('soft-small') + ')" opacity=".8"/>' +
-      '<path d="M 54 312 C 168 194 312 126 470 116 C 650 104 816 184 946 305" fill="none" stroke="#220708" stroke-width="7" opacity=".9"/>' +
-      '<path d="M 54 312 C 166 436 320 516 492 508 C 666 500 824 426 946 305" fill="none" stroke="url(#' + id('lid-edge') + ')" stroke-width="15" filter="url(#' + id('soft-small') + ')" opacity=".56"/>' +
-      '<path d="M 54 312 C 166 436 320 516 492 508 C 666 500 824 426 946 305" fill="none" stroke="#2a090a" stroke-width="4" opacity=".8"/>' +
-      '<path d="M 118 270 C 242 158 396 114 518 115 C 670 116 800 178 886 270" fill="none" stroke="#8a3b2e" stroke-width="2.2" opacity=".3"/>' +
-      '<path d="M 96 285 C 224 176 360 136 502 136" fill="none" stroke="#b35b42" stroke-width="1.3" opacity=".22"/>' +
-      '<path d="M 112 356 C 238 454 378 488 521 492" fill="none" stroke="#8d3328" stroke-width="1.5" opacity=".23"/>' +
-      '<path d="M 150 250 C 176 226 214 204 258 188" fill="none" stroke="#b15e49" stroke-width="1" opacity=".2"/>' +
-      '<path d="M 744 212 C 798 236 842 266 876 296" fill="none" stroke="#9f4738" stroke-width="1.1" opacity=".18"/>' +
-      '<path d="M 30 300 C 54 240 112 184 190 152" fill="none" stroke="#7d2e24" stroke-width="2.2" opacity=".25"/>' +
-      '<path d="M 970 286 C 948 232 898 178 824 146" fill="none" stroke="#5a1b18" stroke-width="2" opacity=".2"/>' +
-      '<path d="M 36 462 C 92 504 148 538 218 554" fill="none" stroke="#531518" stroke-width="1.6" opacity=".16"/>' +
-      '<path d="M 964 456 C 906 500 844 526 776 540" fill="none" stroke="#56171a" stroke-width="1.6" opacity=".14"/>' +
-    '</g>' +
-    '<g class="eye-body" clip-path="url(#' + id('eye-clip') + ')">' +
-      '<g class="eye-material">' +
-      '<g class="cv-sclera">' +
-        '<path d="' + EYE_PATH + '" fill="url(#' + id('sclera') + ')"/>' +
-        '<circle cx="500" cy="308" r="300" fill="url(#' + id('sclera-bloom') + ')"/>' +
-        '<ellipse cx="392" cy="244" rx="220" ry="128" fill="url(#' + id('cold') + ')" opacity=".34" filter="url(#' + id('soft-small') + ')"/>' +
-        '<ellipse cx="500" cy="160" rx="438" ry="118" fill="#190609" opacity=".5" filter="url(#' + id('soft-small') + ')"/>' +
-        '<ellipse cx="500" cy="486" rx="400" ry="84" fill="#3b0c0f" opacity=".38" filter="url(#' + id('soft-small') + ')"/>' +
-        '<ellipse cx="80" cy="312" rx="66" ry="46" fill="#67231f" opacity=".32" filter="url(#' + id('soft-small') + ')"/>' +
-        '<ellipse cx="920" cy="308" rx="70" ry="44" fill="#58191c" opacity=".28" filter="url(#' + id('soft-small') + ')"/>' +
-        '<path d="M 70 310 C 96 289 112 305 118 324 C 104 342 82 349 70 332 Z" fill="url(#' + id('caruncle') + ')" opacity=".65"/>' +
-        '<ellipse cx="500" cy="466" rx="342" ry="42" fill="#f2c3a4" opacity=".13" filter="url(#' + id('soft-small') + ')"/>' +
-        '<ellipse cx="388" cy="298" rx="175" ry="54" transform="rotate(-8 388 298)" fill="#fff0da" opacity=".06" filter="url(#' + id('soft-small') + ')"/>' +
-      '</g>' +
-      '<g class="eye-veins" opacity=".86">' + buildVeinLayers(prefix) + '</g>' +
-      '<g class="eye-gaze">' +
-        '<circle cx="500" cy="308" r="182" fill="#240a08" opacity=".8" filter="url(#' + id('soft-small') + ')"/>' +
-        '<g clip-path="url(#' + id('iris-clip') + ')">' +
-          '<circle class="cv-iris-base" cx="500" cy="308" r="166" fill="url(#' + id('iris') + ')"/>' +
-          '<g class="cv-fibers" filter="url(#' + id('iris-rough') + ')" opacity=".95">' + fiberLayers(prefix) + '</g>' +
-          '<g class="cv-crypts" opacity=".9">' + buildCrypts() + '</g>' +
-          '<g class="cv-iris-detail">' +
-          '<g class="cv-flecks" opacity=".9">' + buildFlecks() + '</g>' +
-          '<ellipse cx="468" cy="254" rx="88" ry="44" transform="rotate(-28 468 254)" fill="#2c0a06" opacity=".16" filter="url(#' + id('soft-small') + ')"/>' +
-          '<circle cx="500" cy="308" r="91" fill="#3d100a" opacity=".42" filter="url(#' + id('soft-small') + ')"/>' +
-          '<path d="' + buildCollarette() + '" fill="none" stroke="#e7b173" stroke-width="3.2" opacity=".19" filter="url(#' + id('soft-small') + ')"/>' +
-          '<path d="' + buildCollarette() + '" fill="none" stroke="#f6cd91" stroke-width="0.85" opacity=".32"/>' +
-          '<circle cx="500" cy="308" r="166" fill="url(#' + id('iris-depth') + ')"/>' +
-          '</g>' +
-          '<path class="cv-glint" d="M 377 274 C 397 231 448 200 512 192 C 468 215 421 250 397 296 Z" fill="url(#' + id('glint') + ')" opacity=".5" filter="url(#' + id('soft-small') + ')"/>' +
-          '<ellipse cx="432" cy="236" rx="21" ry="8" transform="rotate(-35 432 236)" fill="#c8ede4" opacity=".25" filter="url(#' + id('soft-small') + ')"/>' +
-          '<ellipse cx="570" cy="370" rx="11" ry="7" transform="rotate(-26 570 370)" fill="#fff2d8" opacity=".42" filter="url(#' + id('soft-small') + ')"/>' +
-          '<ellipse cx="522" cy="232" rx="18" ry="31" transform="rotate(19 522 232)" fill="#ffe9c8" opacity=".13" filter="url(#' + id('soft-small') + ')"/>' +
-        '</g>' +
-        '<circle cx="500" cy="308" r="165" fill="none" stroke="#1b0707" stroke-width="12" opacity=".92"/>' +
-        '<circle cx="500" cy="308" r="170" fill="none" stroke="#c87c42" stroke-width="1.3" opacity=".3"/>' +
-        '<circle cx="500" cy="308" r="160" fill="none" stroke="#e2ad71" stroke-width="0.8" opacity=".22"/>' +
-        '<ellipse cx="482" cy="286" rx="16" ry="8" transform="rotate(-27 482 286)" fill="#fff8ea" opacity=".16" filter="url(#' + id('soft-small') + ')"/>' +
-        '<g class="eye-pupil">' +
-          '<g class="eye-pupil-core">' +
-            '<path d="' + pupilPath + '" fill="url(#' + id('pupil') + ')" stroke="#3a120e" stroke-width="2"/>' +
-            '<circle cx="500" cy="308" r="49" fill="#020102" opacity=".9"/>' +
-            '<path class="cv-pupil-rim" d="' + pupilPath + '" fill="none" stroke="#d58c54" stroke-width="1.2" opacity=".3"/>' +
-          '</g>' +
-        '</g>' +
-        '<circle class="iris-shock" cx="500" cy="308" r="177" fill="none" stroke="#ffd3a1" stroke-width="1.4"/>' +
-      '</g>' +
-      '<g class="eye-glints" opacity=".8">' +
-        '<path d="M 70 312 C 190 258 286 219 402 193" fill="none" stroke="#fff0dc" stroke-width="0.8" opacity=".14"/>' +
-        '<ellipse cx="374" cy="206" rx="72" ry="11" transform="rotate(20 374 206)" fill="#fff2dc" opacity=".1" filter="url(#' + id('soft-small') + ')"/>' +
-      '</g>' +
-      '<ellipse cx="500" cy="152" rx="358" ry="122" fill="#130507" opacity=".5" filter="url(#' + id('soft-small') + ')"/>' +
-      '<ellipse cx="500" cy="505" rx="332" ry="34" fill="#f9d6b9" opacity=".16" filter="url(#' + id('soft-small') + ')"/>' +
-      '</g>' +
-    '</g>' +
-    (build ? initMarkup(id) : '') +
-    '<g class="eye-lid-glow" fill="none">' +
-      '<path d="M 54 312 C 168 194 312 126 470 116 C 650 104 816 184 946 305" stroke="#f1ae72" stroke-width="1" opacity=".2"/>' +
-      '<path d="M 54 312 C 166 436 320 516 492 508 C 666 500 824 426 946 305" stroke="#ffd0a1" stroke-width="1" opacity=".2"/>' +
-    '</g>' +
-  '</svg>';
+  const fibers = [];
+  const hatch = [];
+  const folds = [];
+  const point = (a, r) => `${(500 + Math.cos(a) * r).toFixed(2)} ${(308 + Math.sin(a) * r).toFixed(2)}`;
+  for (let i = 0; i < 360; i++) {
+    const a = i / 360 * TAU;
+    const inner = 59 + noise(i, 2) * 20;
+    const outer = 148 + noise(i, 3) * 12;
+    const bend = (noise(i, 4) - .5) * .055;
+    fibers.push(`<path d="M ${point(a, inner)} Q ${point(a + bend, 105)} ${point(a, outer)}" stroke="${i % 4 === 0 ? '#e6c7a7' : i % 3 === 0 ? '#9e7b65' : '#c09b7a'}" stroke-width="${(.35 + noise(i, 7) * .5).toFixed(2)}" opacity="${(.35 + noise(i, 8) * .5).toFixed(2)}"/>`);
+  }
+  for (let i = 0; i < 65; i++) {
+    const y = 120 + i * 6;
+    hatch.push(`<path d="M 45 ${y} Q 500 ${y - 48} 955 ${y + 3}"/>`);
+  }
+  for (let i = 0; i < 9; i++) {
+    const d = i * 5;
+    folds.push(`<path d="M ${64 + d} ${306 - d * .35} C 190 ${178 - d} 330 ${98 - d * .45} 470 ${102 - d * .35} C 650 ${92 - d * .35} 810 ${171 - d * .5} ${936 - d} ${298 - d * .3}" opacity="${(.46 - i * .035).toFixed(2)}"/>`);
+    folds.push(`<path d="M ${78 + d} ${328 + d * .2} C 230 ${463 + d * .4} 370 ${523 + d * .45} 492 ${523 + d * .5} C 675 ${513 + d * .5} 820 ${421 + d * .5} ${928 - d} ${323 + d * .2}" opacity="${(.38 - i * .03).toFixed(2)}"/>`);
+  }
+  const markup = `<svg class="abyss-eye eye-etched ${build ? 'abyss-eye--built' : 'abyss-eye--final'}" viewBox="0 0 1000 620" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">
+    <defs>
+      <clipPath id="${id('eye-clip')}"><path d="${EYE_PATH}"/></clipPath>
+      <linearGradient id="${id('gilding')}" x1="0%" y1="65%" x2="100%" y2="35%">
+        <stop stop-color="var(--gilt-shadow)"/><stop offset=".28" stop-color="var(--gilt)"/>
+        <stop offset=".43" stop-color="var(--gilt-light)"/><stop offset=".56" stop-color="var(--gilt-shadow)"/>
+        <stop offset=".79" stop-color="var(--gilt)"/><stop offset="1" stop-color="var(--gilt-shadow)"/>
+      </linearGradient>
+      <linearGradient id="${id('scan')}" x2="0" y2="1"><stop stop-color="var(--accent)" stop-opacity="0"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".12"/></linearGradient>
+    </defs>
+    <g class="eye-tissue" fill="none" stroke="var(--accent)" stroke-width=".65">${folds.join('')}</g>
+    <g class="eye-body" clip-path="url(#${id('eye-clip')})">
+      <g class="eye-material">
+        <g class="cv-sclera"><path d="${EYE_PATH}" fill="var(--bg-elev)"/><g fill="none" stroke="var(--text-soft)" stroke-width=".7" opacity=".42">${hatch.join('')}</g></g>
+        <g class="eye-gaze">
+          <circle class="cv-iris-base" cx="500" cy="308" r="162" fill="var(--field-bg)" stroke="var(--accent)" stroke-width="1.5"/>
+          <g class="cv-fibers" fill="none">${Array.from({length:6},(_,i)=>`<g class="cv-fiber" style="--cv-shell:${i}">${fibers.filter((_,n)=>n%6===i).join('')}</g>`).join('')}</g>
+          <g class="cv-iris-detail" fill="none">
+            <circle cx="500" cy="308" r="155" stroke="var(--accent)" stroke-width=".6"/>
+            <path d="${buildCollarette()}" stroke="#dcc18b" stroke-width=".85" opacity=".8"/>
+            <circle cx="500" cy="308" r="149" stroke="url(#${id('gilding')})" stroke-width="1" stroke-dasharray="1 3 1 3 6 4"/>
+          </g>
+          <g class="eye-pupil"><g class="eye-pupil-core"><path d="${buildPupil()}" fill="#0c0506" stroke="#d5b77d" stroke-width="1.2"/><path class="cv-pupil-rim" d="${buildPupil()}" fill="none" stroke="#d5b77d" stroke-width=".6"/></g></g>
+          <g class="eye-glints" fill="var(--text)"><ellipse cx="470" cy="265" rx="7" ry="3" transform="rotate(-35 470 265)" opacity=".8"/><circle cx="481" cy="254" r="1.8" opacity=".65"/></g>
+          <circle class="iris-shock" cx="500" cy="308" r="177" fill="none" stroke="var(--accent)" stroke-width=".8"/>
+          <circle class="eye-pupil-halo" cx="500" cy="308" r="70" fill="none" stroke="var(--accent)" stroke-width=".6"/>
+        </g>
+      </g>
+    </g>
+    ${build ? initMarkup(id) : ''}
+    <g class="eye-lid-glow" fill="none">
+      <path d="${EYE_PATH}" stroke="url(#${id('gilding')})" stroke-width="1.6"/>
+      <path d="${LID_BOTTOM_LEFT}" stroke="var(--text)" stroke-width=".65" opacity=".65"/>
+      <path d="${EYE_PATH}" transform="translate(500 308) scale(1.003 1.035) translate(-500 -308)" stroke="url(#${id('gilding')})" stroke-width=".9" stroke-dasharray="1 3 5 4 2 3" opacity=".68"/>
+      <path class="lid-glint" d="${EYE_PATH}" pathLength="100" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="3 97"/>
+    </g>
+    <g class="eye-blink" clip-path="url(#${id('eye-clip')})" aria-hidden="true">
+      <g class="blink-lid blink-lid--top"><rect x="-40" y="-330" width="1080" height="640" fill="var(--bg)"/><path d="M -20 309 Q 500 330 1020 309" fill="none" stroke="var(--accent)" stroke-width="1"/></g>
+      <g class="blink-lid blink-lid--bottom"><rect x="-40" y="308" width="1080" height="640" fill="var(--bg)"/><path d="M -20 311 Q 500 290 1020 311" fill="none" stroke="var(--accent)" stroke-width="1"/></g>
+    </g>
+  </svg>`;
+  lastEyeKey = cacheKey;
+  lastEyeMarkup = markup;
+  return markup;
 }
 
 function resetGaze() {
@@ -375,6 +155,18 @@ function resetGaze() {
   eye.style.setProperty('--gaze-distance', '0');
 }
 
+function setGazeOffset(gazeX, gazeY, distance) {
+  const eye = document.querySelector('.abyss-eye');
+  if (!eye) return;
+  const angle = Math.atan2(gazeY, gazeX);
+  eye.style.setProperty('--gaze-x', gazeX.toFixed(2) + 'px');
+  eye.style.setProperty('--gaze-y', gazeY.toFixed(2) + 'px');
+  eye.style.setProperty('--pupil-x', (gazeX * 0.58).toFixed(2) + 'px');
+  eye.style.setProperty('--pupil-y', (gazeY * 0.6).toFixed(2) + 'px');
+  eye.style.setProperty('--gaze-angle', angle.toFixed(3) + 'rad');
+  eye.style.setProperty('--gaze-distance', distance.toFixed(3));
+}
+
 function applyGaze(clientX, clientY) {
   const eye = document.querySelector('.abyss-eye');
   if (!eye) return;
@@ -386,20 +178,57 @@ function applyGaze(clientX, clientY) {
   const dy = clientY - centerY;
   const angle = Math.atan2(dy, dx);
   const distance = Math.min(1, Math.hypot(dx, dy) / Math.max(280, rect.width * 0.58));
-  const gazeX = Math.cos(angle) * 7.2 * distance;
-  const gazeY = Math.sin(angle) * 5.6 * distance;
-  const pupilX = Math.cos(angle) * 4.2 * distance;
-  const pupilY = Math.sin(angle) * 3.4 * distance;
-  eye.style.setProperty('--gaze-x', gazeX.toFixed(2) + 'px');
-  eye.style.setProperty('--gaze-y', gazeY.toFixed(2) + 'px');
-  eye.style.setProperty('--pupil-x', pupilX.toFixed(2) + 'px');
-  eye.style.setProperty('--pupil-y', pupilY.toFixed(2) + 'px');
-  eye.style.setProperty('--gaze-angle', angle.toFixed(3) + 'rad');
-  eye.style.setProperty('--gaze-distance', distance.toFixed(3));
+  setGazeOffset(Math.cos(angle) * 8.4 * distance, Math.sin(angle) * 6.4 * distance, distance);
+  // Whole-stage parallax: the observatory leans a few pixels toward the pointer.
+  const stage = document.querySelector('#hub-stage');
+  if (stage && !motionQuery?.matches) {
+    stage.style.setProperty('--px', ((clientX / window.innerWidth) * 2 - 1).toFixed(3));
+    stage.style.setProperty('--py', ((clientY / window.innerHeight) * 2 - 1).toFixed(3));
+  }
+}
+
+let lastPointerAt = Date.now();
+let saccadeTimer = 0;
+let blinkTimer = 0;
+let doubleBlinkTimer = 0;
+let motionQuery = null;
+
+function idleMotion() {
+  if (motionQuery?.matches) return;
+  if (document.hidden) { saccadeTimer = window.setTimeout(idleMotion, 2000); return; }
+  const eye = document.querySelector('.abyss-eye');
+  if (!eye) return;
+  if (Date.now() - lastPointerAt > 2300) {
+    const angle = Math.random() * TAU;
+    const reach = 0.18 + Math.random() * 0.42;
+    setGazeOffset(Math.cos(angle) * 8.4 * reach, Math.sin(angle) * 6.4 * reach, reach);
+  }
+  saccadeTimer = window.setTimeout(idleMotion, 1800 + Math.random() * 2600);
+}
+
+function blinkOnce() {
+  if (!eyeBound || motionQuery?.matches) return;
+  clearTimeout(blinkTimer);
+  if (document.hidden) { scheduleBlink(); return; }
+  const eyes = document.querySelectorAll('.abyss-eye');
+  eyes.forEach(function (eye) { eye.classList.add('is-blinking'); });
+  window.setTimeout(function () {
+    eyes.forEach(function (eye) { eye.classList.remove('is-blinking'); });
+  }, 680);
+  scheduleBlink();
+}
+
+function scheduleBlink() {
+  blinkTimer = window.setTimeout(function () {
+    blinkOnce();
+    // Occasional double-blink keeps the rhythm from feeling metronomic.
+    if (Math.random() < 0.22) doubleBlinkTimer = window.setTimeout(blinkOnce, 340);
+  }, 4200 + Math.random() * 6800);
 }
 
 function updateGaze(event) {
   if (!event || event.pointerType === 'touch') return;
+  lastPointerAt = Date.now();
   pendingPointer = event;
   if (pointerFrame) return;
   pointerFrame = requestAnimationFrame(function () {
@@ -411,6 +240,7 @@ function updateGaze(event) {
 }
 
 function strikePupil() {
+  if (motionQuery?.matches) return;
   const eye = document.querySelector('.abyss-eye');
   if (!eye) return;
   const pupil = eye.querySelector('.eye-pupil-core');
@@ -438,16 +268,53 @@ function strikePupil() {
   spring.oncancel = function () { pupil.style.transform = ''; };
 }
 
+function stopEye() {
+  if (!eyeBound) return;
+  eyeController?.abort();
+  eyeController = null;
+  eyeBound = false;
+  clearTimeout(saccadeTimer);
+  clearTimeout(blinkTimer);
+  clearTimeout(doubleBlinkTimer);
+  cancelAnimationFrame(pointerFrame);
+  pointerFrame = 0;
+  pendingPointer = null;
+  document.querySelectorAll('.abyss-eye').forEach(eye => {
+    eye.classList.remove('is-blinking', 'is-striking');
+    eye.querySelectorAll('*').forEach(node => node.getAnimations().forEach(animation => animation.cancel()));
+  });
+  resetGaze();
+}
 function initEye() {
-  if (eyeBound) return;
+  const stage = document.querySelector('.observatory');
+  if (!stage || eyeBound) return;
   eyeBound = true;
-  window.addEventListener('mousemove', updateGaze, { passive: true });
-  window.addEventListener('mouseleave', resetGaze, { passive: true });
-  window.addEventListener('blur', resetGaze);
-  document.addEventListener('pointerdown', function (event) {
+  eyeController = new AbortController();
+  const signal = eyeController.signal;
+  motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const focusedInput = () => document.activeElement?.matches('input,textarea,select,[contenteditable="true"]');
+  stage.addEventListener('pointermove', event => {
+    if (!motionQuery.matches && !focusedInput()) updateGaze(event);
+  }, { passive: true, signal });
+  stage.addEventListener('pointerleave', resetGaze, { passive: true, signal });
+  stage.addEventListener('pointerdown', event => {
+    if (motionQuery.matches || focusedInput() || !event.target.closest('.eye-shell')) return;
+    lastPointerAt = Date.now();
     applyGaze(event.clientX, event.clientY);
     strikePupil();
-  }, { passive: true, capture: true });
+  }, { passive: true, signal });
+  const schedule = () => {
+    clearTimeout(saccadeTimer);
+    clearTimeout(blinkTimer);
+    clearTimeout(doubleBlinkTimer);
+    resetGaze();
+    document.querySelectorAll('.abyss-eye').forEach(eye => eye.classList.remove('is-blinking'));
+    if (!motionQuery.matches) {
+      saccadeTimer = window.setTimeout(idleMotion, 2600);
+      blinkTimer = window.setTimeout(blinkOnce, 3600);
+    }
+  };
+  motionQuery.addEventListener('change', schedule, { signal });
+  schedule();
 }
-
-export { eyeMarkup, initEye, resetGaze };
+export { eyeMarkup, initEye, resetGaze, stopEye };

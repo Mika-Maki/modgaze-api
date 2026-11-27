@@ -72,7 +72,7 @@ async function submitHarness(kind, enterError) {
   const form = { dataset: { form: kind }, querySelector: selector => selector === '.form-error' ? fieldError : selector === '[type="submit"]' ? button : null };
   const calls = [];
   const forms = await browserModule('forms.js', {
-    app, FormData: class { get() { return 'test-login-password'; } },
+    readableError: error => error.message || String(error), app, FormData: class { get() { return 'test-login-password'; } },
     api: async () => ({ csrfToken: 'login-response-csrf' }),
     enterApp: async options => { calls.push(options); if (enterError) throw enterError; },
   });
@@ -95,4 +95,26 @@ test('missing-cookie errors remain in the login form instead of a login/logout f
   assert.ok(h.fieldError.textContent.includes('Cookie'));
   assert.ok(h.fieldError.classList.contains('show'));
   assert.equal(h.button.disabled, false);
+});
+
+test('entry build is remembered per tab after auth, with a fresh build on login and storage restrictions tolerated', async () => {
+  const memory = new Map();
+  const sessionStorage = {
+    getItem: key => memory.get(key),
+    setItem: (key, value) => memory.set(key, value),
+    removeItem: key => memory.delete(key),
+  };
+  const document = { body: { classList: classList() }, querySelector: () => null };
+  const first = await browserModule('crt.js', { document, sessionStorage, clearTimeout });
+  assert.equal(first.primeCrt({ newLogin: true }), true);
+  assert.deepEqual([...memory.values()], ['1']);
+  const restored = await browserModule('crt.js', { document, sessionStorage, clearTimeout });
+  assert.equal(restored.primeCrt(), false);
+  assert.equal(restored.primeCrt({ newLogin: true }), true);
+  restored.standDownCrt({ endSession: true });
+  assert.equal(memory.size, 0);
+  assert.equal(restored.primeCrt(), true);
+  const restricted = await browserModule('crt.js', { document, clearTimeout });
+  assert.equal(restricted.primeCrt(), true);
+  assert.doesNotThrow(() => restricted.standDownCrt({ endSession: true }));
 });

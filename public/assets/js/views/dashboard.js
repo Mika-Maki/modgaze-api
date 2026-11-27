@@ -1,9 +1,9 @@
-import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, tokenUsageCards, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
+import { $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, billingCards, tokenUsageCards, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
 /* ---------------- overview ---------------- */
 function renderTokenUsage() {
   const usage = app.tokenUsageSession === app.csrf ? app.tokenUsage : null;
   const state = app.tokenUsageLoading ? '正在刷新…' : app.tokenUsageError ? (usage ? '刷新失败，保留上次用量' : '暂时无法加载用量') : '';
-  return '<div class="token-usage-grid">' + tokenUsageCards(usage) + '</div><p class="token-usage-note">' + (usage ? esc(usage.day) + ' · 日界时区 ' + esc(usage.timeZone) + ' · ' : '') + 'Total = In + Out；Cached 已含在 In 中。仅累计上游已返回的用量，缺失部分不估算。' + (state ? ' <span role="status">' + state + '</span>' : '') + '</p>';
+  return '<div class="token-usage-grid">' + tokenUsageCards(usage) + billingCards(usage?.billing) + '</div><p class="token-usage-note">' + (usage ? esc(usage.day) + ' · 日界时区 ' + esc(usage.timeZone) + ' · ' : '') + 'Total = In + Out；Cached 已含在 In 中。仅累计上游已返回的用量，缺失部分不估算。费用按模型配置，仅累计可结算的用量，USD 与 CNY 不换汇，不代表上游实际账单。' + (state ? ' <span role="status">' + state + '</span>' : '') + '</p>';
 }
 function updateTokenUsage() {
   $$('[data-token-usage]').forEach(node => { node.innerHTML = renderTokenUsage(); });
@@ -100,7 +100,7 @@ function groupHealthRow(group, stat) {
   const requests = stat?.requests || 0;
   const errors = stat?.errors || 0;
   return `<a class="group-mini" href="#/groups/${encodeURIComponent(group.id)}/overview">
-    <span class="group-mini-mark" style="--card-accent:${groupAccent(group.id)};color:${groupAccent(group.id)}">${esc(group.id.slice(0, 2).toUpperCase())}</span>
+    <span class="group-mini-mark">${esc(group.id.slice(0, 2).toUpperCase())}</span>
     <span class="group-mini-copy"><b>${esc(group.name)}</b><span>${esc(group.id)} · ${group.models.length} models</span></span>
     <span class="group-mini-meta">${group.enabled ? '<i class="dot dot-green"></i>' : '<i class="dot dot-red"></i>'}<span class="live-count">${fmtNum(requests)} req</span>${errors ? '<span class="badge badge-red">' + errors + '</span>' : ''}</span>
   </a>`;
@@ -129,7 +129,7 @@ function protocolMixHtml(stats) {
   return PROTOCOLS.map(protocol => {
     const count = counts[protocol] || 0;
     const percent = total ? (count / total) * 100 : 0;
-    return `<div class="mix-row"><span class="mix-name"><i class="dot" style="background:currentColor;color:${protocol === 'chat' ? '#c4b5fd' : protocol === 'responses' ? '#67e8f9' : '#fcd34d'}"></i>${PROTOCOL_LABEL[protocol]}</span><span class="mix-bar"><span style="width:${percent.toFixed(1)}%"></span></span><span class="mix-value">${fmtNum(count)}</span></div>`;
+    return `<div class="mix-row"><span class="mix-name"><i class="dot"></i>${PROTOCOL_LABEL[protocol]}</span><span class="mix-bar"><span style="width:${percent.toFixed(1)}%"></span></span><span class="mix-value">${fmtNum(count)}</span></div>`;
   }).join('');
 }
 function trafficChartSvg(stats) {
@@ -185,7 +185,7 @@ function updateLiveStats() {
   set('error-rate', fmtPercent(stats.errorRate || 0));
   set('uptime', fmtDuration(runtime().uptimeMs || 0));
   $$('[data-hub-requests]').forEach(function (node) { node.textContent = fmtNum(stats.requests || 0); });
-  $$('[data-hub-errors]').forEach(function (node) { node.textContent = fmtPercent(stats.errorRate || 0) + ' errors'; });
+  $$('[data-hub-errors]').forEach(function (node) { node.textContent = fmtPercent(stats.errorRate || 0); });
   const chart = $('#traffic-chart');
   if (chart) chart.innerHTML = trafficChartSvg(stats);
   const mix = $('#protocol-mix');

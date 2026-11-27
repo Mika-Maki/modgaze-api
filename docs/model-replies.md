@@ -1,5 +1,7 @@
 # 模型提示词和上游回复兼容
 
+DeepSeek 工具调用思考回传、Messages 签名透传与官方地址规则见 [思考协议兼容](thinking-protocol.md)。
+
 在管理台的模型编辑器里，可分别设置系统提示词和响应兼容开关。配置只影响这个模型；客户端继续使用原来的模型名和 API。私有配置里的模型条目示例：
 
 ```json
@@ -18,3 +20,5 @@
 如果答复字段是 Fernet 密文，`fernetKeyEnv` 填**环境变量名**。在代理服务环境里将该变量设为上游加密时使用的同一把 Fernet 密钥（32 字节的 URL-safe Base64 表示）。不要把密钥值填在模型配置中。普通 Linux 启动继承进程环境；Android 自启入口会清空宿主环境，需要在 chroot 内为代理进程提供该变量，不能依赖交互终端里的 export。更换环境变量后要重启代理。
 
 代理先验证签名，再解密回复。缺少密钥或验签失败不能恢复明文；新生成一把密钥也不能解开已有的密文。内部推理、工具参数和轮次状态不会因为看起来像 Fernet 就被当成回复。
+
+**协议载荷透传。** 成功的 Responses 响应会按字段位置保留 `function_call.arguments`、`custom_tool_call.input`、数组形式的 `encrypted_function_args`、消息/推理/压缩项的 `encrypted_content`，以及 `agent_message` 的加密内容块；对应的 SSE 参数增量、完成事件和响应快照同样保留。此行为不依赖 `responseCompatibility` 或本地解密密钥。普通文本、metadata、错误响应及管理台预览不获得该例外，API 凭证脱敏仍然生效。

@@ -3,12 +3,21 @@ import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { join, parse, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createTokenBackups } from './token-backups.mjs';
+import { chargeNanos, normalizeBillingLimits, normalizePricing } from './billing.mjs';
 
 const TOKEN_FIELDS = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens'];
 const LIMIT_FIELDS = ['totalTokens', 'inputTokens', 'outputTokens', 'cachedTokens', 'dayTokens'];
 const COLUMNS = ['input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens'];
 const MAX_INTEGER = Number.MAX_SAFE_INTEGER;
 const APPLICATION_ID = 1297568853;
+const NANOS_PER_UNIT = 1_000_000_000;
+const SELECT_TOTALS = `SELECT usage_totals.*, usd_nanos, cny_nanos FROM usage_totals
+  LEFT JOIN billing_totals USING (identity, period) WHERE usage_totals.identity=? AND usage_totals.period=?`;
+
+function balances(totalRow, todayRow) {
+  const money = row => ({ USD: (row?.usd_nanos ?? 0) / NANOS_PER_UNIT, CNY: (row?.cny_nanos ?? 0) / NANOS_PER_UNIT });
+  return { total: totalsFromRow(totalRow), today: totalsFromRow(todayRow), billing: { total: money(totalRow), today: money(todayRow) } };
+}
 // This queue only orders disk operations; it never contains token balances.
 const directories = new Map();
 
@@ -164,9 +173,30 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
             CREATE TABLE measured_requests (digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32)) WITHOUT ROWID;
             PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=1;
           `);
-        } else if (version !== 1 || application !== APPLICATION_ID) {
+        } else if (![1, 2, 3].includes(version) || application !== APPLICATION_ID) {
           throw new Error('Unsupported token ledger schema');
         }
+        // Separate counters preserve legacy token rows and never reprice history.
+        if (version < 2) db.exec(`
+          CREATE TABLE billing_totals (
+            identity TEXT NOT NULL, period TEXT NOT NULL,
+            usd_nanos INTEGER NOT NULL CHECK(typeof(usd_nanos)='integer' AND usd_nanos BETWEEN 0 AND ${MAX_INTEGER}),
+            cny_nanos INTEGER NOT NULL CHECK(typeof(cny_nanos)='integer' AND cny_nanos BETWEEN 0 AND ${MAX_INTEGER}),
+            PRIMARY KEY(identity, period)
+          ) WITHOUT ROWID;
+          PRAGMA user_version=2;
+        `);
+        if (version < 3) db.exec(`
+          CREATE TABLE response_usage (
+            response_key TEXT PRIMARY KEY NOT NULL, key_id TEXT NOT NULL, group_identity TEXT,
+            pricing TEXT NOT NULL, currency TEXT,
+            pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1)), usage TEXT NOT NULL DEFAULT '{}',
+            charge_nanos INTEGER NOT NULL DEFAULT 0 CHECK(charge_nanos BETWEEN 0 AND ${MAX_INTEGER}),
+            day TEXT, measured INTEGER NOT NULL DEFAULT 0 CHECK(measured IN (0,1))
+          ) WITHOUT ROWID;
+          CREATE INDEX response_usage_pending ON response_usage(key_id,currency) WHERE pending=1;
+          PRAGMA user_version=3;
+        `);
         db.exec('CREATE TABLE IF NOT EXISTS backup_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID');
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -192,19 +222,60 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
 
   function readSnapshot(db, keyId, time) {
     const day = localDay(time);
-    const select = db.prepare('SELECT * FROM usage_totals WHERE identity=? AND period=?');
+    const select = db.prepare(SELECT_TOTALS);
     db.exec('BEGIN');
     try {
-      const total = totalsFromRow(select.get(keyId ?? '', ''));
-      const today = totalsFromRow(select.get(keyId ?? '', day));
+      const result = balances(select.get(keyId ?? '', ''), select.get(keyId ?? '', day));
       db.exec('COMMIT');
-      return { day, date: day, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, total, today };
+      return { day, date: day, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...result };
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
+  function aggregate(db, identities, day, values, observations, requests, pricing, charge) {
+    const counters = [...COLUMNS, 'requests', ...COLUMNS.map(column => `observed_${column}`)];
+    const update = db.prepare(`INSERT INTO usage_totals(identity,period,${counters.join(',')})
+      VALUES (${Array(counters.length + 2).fill('?').join(',')})
+      ON CONFLICT(identity,period) DO UPDATE SET ${counters.map(column => `${column}=${column}+excluded.${column}`).join(',')}`);
+    const bill = charge > 0 && db.prepare(`INSERT INTO billing_totals(identity,period,usd_nanos,cny_nanos) VALUES (?,?,?,?)
+      ON CONFLICT(identity,period) DO UPDATE SET usd_nanos=usd_nanos+excluded.usd_nanos, cny_nanos=cny_nanos+excluded.cny_nanos`);
+    // Learning cached input later can reduce the cumulative price. Apply that
+    // correction to the original accounting day, not to a new day's balance.
+    const refund = charge < 0 && db.prepare('UPDATE billing_totals SET usd_nanos=usd_nanos+?,cny_nanos=cny_nanos+? WHERE identity=? AND period=?');
+    for (const identity of identities) for (const period of ['', day]) {
+      update.run(identity, period, ...values, requests, ...observations);
+      const usd = pricing?.currency === 'USD' ? charge : 0, cny = pricing?.currency === 'CNY' ? charge : 0;
+      if (bill) bill.run(identity, period, usd, cny);
+      if (refund && refund.run(usd, cny, identity, period).changes !== 1) throw new Error('Missing original response charge');
+    }
+  }
+
   return {
-    async record({ requestId, keyId, group, groupUsageIdentity: identity, usage, time } = {}) {
+    // Called only for genuine IDs observed on an authorized creation response.
+    // All metadata is frozen at creation; later GETs cannot change ownership or
+    // tariff. Only hashes and accounting metadata enter this durable table.
+    bindResponse({ responseKey, keyId, group, groupUsageIdentity: identity, pricing, background = false } = {}) {
+      keyIdentity(responseKey); keyIdentity(keyId);
+      if (typeof background !== 'boolean') throw new TypeError('background must be a boolean');
+      const groupKey = groupUsageIdentity(group, identity);
+      const normalized = normalizePricing(pricing), tariff = JSON.stringify(normalized);
+      return enqueue(db => db.prepare('INSERT OR IGNORE INTO response_usage(response_key,key_id,group_identity,pricing,currency,pending) VALUES (?,?,?,?,?,?)')
+        .run(responseKey, keyId, groupKey, tariff, normalized?.currency ?? null, Number(background)));
+    },
+    completeResponse({ responseKey, status, hasUsage = false } = {}) {
+      keyIdentity(responseKey);
+      if (!['completed', 'incomplete', 'failed', 'cancelled'].includes(status)) return Promise.resolve();
+      return enqueue(db => {
+        const failed = status === 'failed' || status === 'cancelled';
+        // Terminal success requires usage in the terminal response, not merely
+        // an earlier zero/partial snapshot. A confirmed failure/cancel closes
+        // admission even when the provider reports no consumed tokens.
+        if (failed || hasUsage) db.prepare('UPDATE response_usage SET pending=0 WHERE response_key=? AND (?=1 OR measured=1)')
+          .run(responseKey, Number(failed));
+      });
+    },
+    async record({ requestId, keyId, group, groupUsageIdentity: identity, usage, pricing, time, responseKey } = {}) {
       keyIdentity(keyId);
+      if (responseKey !== undefined) keyIdentity(responseKey);
       if (typeof requestId !== 'string' || !requestId || requestId.length > 1024) throw new TypeError('requestId must be a nonempty string of at most 1024 characters');
       if (!usage || typeof usage !== 'object' || Array.isArray(usage)) throw new TypeError('usage must be an object');
       const present = TOKEN_FIELDS.map(field => usage[field] !== undefined && usage[field] !== null);
@@ -216,16 +287,33 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       return enqueue(db => {
         db.exec('BEGIN IMMEDIATE');
         try {
-          const inserted = db.prepare('INSERT OR IGNORE INTO measured_requests(digest) VALUES (?)').run(digest).changes;
-          if (inserted) {
-            const counters = [...COLUMNS, 'requests', ...COLUMNS.map(column => `observed_${column}`)];
-            const update = db.prepare(`INSERT INTO usage_totals(identity,period,${counters.join(',')})
-              VALUES (${Array(counters.length + 2).fill('?').join(',')})
-              ON CONFLICT(identity,period) DO UPDATE SET ${counters.map(column => `${column}=${column}+excluded.${column}`).join(',')}`);
-            const params = [...values, 1, ...present.map(Number)];
-            const groupKey = groupUsageIdentity(group, identity);
-            for (const identity of groupKey ? ['', keyId, groupKey] : ['', keyId]) {
-              for (const period of ['', day]) update.run(identity, period, ...params);
+          let inserted = false;
+          if (responseKey !== undefined) {
+            const row = db.prepare('SELECT * FROM response_usage WHERE response_key=?').get(responseKey);
+            // A pre-upgrade ownership entry has no trustworthy historical price
+            // or settlement marker. Never reprice or count its echoed usage.
+            if (row) {
+              const previous = JSON.parse(row.usage), next = { ...previous };
+              for (const [i, field] of TOKEN_FIELDS.entries()) if (present[i]) next[field] = Math.max(previous[field] ?? 0, values[i]);
+              const priorTotal = Math.max(previous.totalTokens ?? 0, (previous.inputTokens ?? 0) + (previous.outputTokens ?? 0));
+              const nextTotal = Math.max(next.totalTokens ?? 0, (next.inputTokens ?? 0) + (next.outputTokens ?? 0));
+              integer(nextTotal, 'cumulative totalTokens');
+              const deltas = TOKEN_FIELDS.map((field, i) => i === 3 ? nextTotal - priorTotal : (next[field] ?? 0) - (previous[field] ?? 0));
+              const observations = TOKEN_FIELDS.map(field => Number(next[field] !== undefined && previous[field] === undefined));
+              const tariff = JSON.parse(row.pricing), charge = chargeNanos(tariff, next) ?? 0;
+              inserted = !row.measured || deltas.some(Boolean) || observations.some(Boolean) || charge !== row.charge_nanos;
+              if (inserted) {
+                aggregate(db, row.group_identity ? ['', row.key_id, row.group_identity] : ['', row.key_id], row.day ?? day,
+                  deltas, observations, row.measured ? 0 : 1, tariff, charge - row.charge_nanos);
+                db.prepare('UPDATE response_usage SET usage=?,charge_nanos=?,day=?,measured=1 WHERE response_key=?')
+                  .run(JSON.stringify(next), charge, row.day ?? day, responseKey);
+              }
+            }
+          } else {
+            inserted = db.prepare('INSERT OR IGNORE INTO measured_requests(digest) VALUES (?)').run(digest).changes;
+            if (inserted) {
+              const groupKey = groupUsageIdentity(group, identity);
+              aggregate(db, groupKey ? ['', keyId, groupKey] : ['', keyId], day, values, present.map(Number), 1, pricing, chargeNanos(pricing, usage) ?? 0);
             }
           }
           db.exec('COMMIT');
@@ -265,12 +353,12 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       localDay(time);
       return enqueue(db => {
         const day = localDay(time);
-        const select = db.prepare('SELECT * FROM usage_totals WHERE identity=? AND period=?');
+        const select = db.prepare(SELECT_TOTALS);
         db.exec('BEGIN');
         try {
           const rows = [];
           for (const [group, identity] of identities) {
-            rows.push([group, { total: totalsFromRow(select.get(identity, '')), today: totalsFromRow(select.get(identity, day)) }]);
+            rows.push([group, balances(select.get(identity, ''), select.get(identity, day))]);
           }
           const result = Object.fromEntries(rows);
           db.exec('COMMIT');
@@ -278,12 +366,20 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
     },
-    async check(keyId, rawLimits = {}) {
+    async check(keyId, rawLimits = {}, rawBillingLimits = {}, currency) {
       keyIdentity(keyId);
       const limits = normalizeTokenLimits(rawLimits);
+      const billingLimits = normalizeBillingLimits(rawBillingLimits);
       const time = now();
       localDay(time);
-      const snapshot = await enqueue(db => readSnapshot(db, keyId, time));
+      const tokenLimited = Object.values(limits).some(value => value > 0);
+      const { snapshot, pending } = await enqueue(db => ({
+        snapshot: readSnapshot(db, keyId, time),
+        pending: db.prepare('SELECT 1 FROM response_usage WHERE key_id=? AND pending=1 AND (?=1 OR currency=?) LIMIT 1')
+          .get(keyId, Number(tokenLimited), currency ?? null),
+      }));
+      // Idempotency headers never authorize a quota exception: upstreams may
+      // ignore them. Every generation must pass both balances and settlement.
       for (const field of LIMIT_FIELDS) {
         const used = field === 'dayTokens' ? snapshot.today.totalTokens : snapshot.total[field];
         if (limits[field] > 0 && used >= limits[field]) {
@@ -297,6 +393,16 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
           }
           throw error;
         }
+      }
+      if ((currency === 'USD' || currency === 'CNY') && billingLimits?.[currency] > 0 && snapshot.billing.total[currency] >= billingLimits[currency]) {
+        throw Object.assign(new Error('Billing quota exceeded: ' + currency), {
+          status: 429, statusCode: 429, type: 'billing_quota_exceeded', code: 'billing_quota_exceeded', currency,
+        });
+      }
+      if (pending && (tokenLimited || billingLimits?.[currency] > 0)) {
+        throw Object.assign(new Error('A background response is awaiting usage settlement; retrieve its terminal result or cancel it while the response is accessible. If it is unavailable, ask the administrator to review usage before adjusting the quota or replacing the key'), {
+          status: 429, statusCode: 429, type: 'response_settlement_pending', code: 'response_settlement_pending',
+        });
       }
       return snapshot;
     },

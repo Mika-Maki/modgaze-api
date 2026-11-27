@@ -2,15 +2,16 @@ import { createHash, randomBytes } from 'node:crypto';
 import { PROTOCOLS } from './router.mjs';
 import {
   assertGroupId, assertLabel, assertNote, findKeyEntry, groupById, httpError,
-  normalizeModel, normalizeRoute, normalizeSecret, recordKeyMeta, removeKeyMeta,
+  normalizeModel, normalizeRoute, normalizeSecret, normalizeUpstreams, recordKeyMeta, removeKeyMeta,
   resolvedGroupById, sanitizeGroup, setKeyLabel,
 } from './admin-store.mjs';
-import { addAccessKey, addGeneratedVirtualKey, assertProtocol, keyCount, modelFrom } from './admin-keys.mjs';
+import { addAccessKey, addGeneratedVirtualKey, assertProtocol, keyCount, modelFrom, setBillingLimits } from './admin-keys.mjs';
 import { normalizeGroupRateLimits } from './rate-limit.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
 import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
 import { discoverUpstreamModels } from './admin-discovery.mjs';
 import { probeModelProtocols } from './admin-probe.mjs';
+import { isMergedGroup, poolEntries } from './merged-group.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -27,9 +28,11 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
     if (req.method !== 'POST') throw httpError(405, '不支持的方法');
     const body = await readJson(req);
     const id = assertGroupId(body.id);
+    const type = body.type ?? 'standard';
+    if (!['standard', 'merged'].includes(type)) throw httpError(400, '分组类型必须是 standard 或 merged');
     if (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > 80)) throw httpError(400, '分组名称不能超过 80 字符');
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw httpError(400, 'enabled 必须是布尔值');
-    if (!isObject(body.routes) || !Object.keys(body.routes).length) throw httpError(400, '至少配置一个协议路由');
+    if (type !== 'merged' && (!isObject(body.routes) || !Object.keys(body.routes).length)) throw httpError(400, '至少配置一个协议路由');
     if (!Array.isArray(body.models) || !body.models.length) throw httpError(400, '至少添加一个模型');
     if (body.virtualApiKeys !== undefined && !Array.isArray(body.virtualApiKeys)) throw httpError(400, 'virtualApiKeys 必须是数组');
     if (body.apiKeys !== undefined && !Array.isArray(body.apiKeys)) throw httpError(400, 'apiKeys 必须是数组');
@@ -39,6 +42,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
       if (raw.groups.some(group => group.id === id)) throw httpError(409, '分组 ID 已存在：' + id);
       const group = {
         id,
+        type,
         groupUsageIdentity: 'gid:' + randomBytes(16).toString('hex'),
         name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : id,
         note: assertNote(body.note),
@@ -49,22 +53,24 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         models: [],
         rateLimits: normalizeGroupRateLimits(body.rateLimits),
       };
-      for (const [protocol, route] of Object.entries(body.routes)) {
+      for (const [protocol, route] of Object.entries(body.routes ?? {})) {
         assertProtocol(protocol);
         if (route === null) continue;
         group.routes[protocol] = normalizeRoute(route, null, protocol + ' 路由');
       }
-      if (!Object.keys(group.routes).length) throw httpError(400, '至少配置一个有效的协议路由');
+      if (type === 'merged') group.upstreams = normalizeUpstreams(body.upstreams);
+      else if (!Object.keys(group.routes).length) throw httpError(400, '至少配置一个有效的协议路由');
       for (const value of body.models) group.models.push(normalizeModel(modelFrom(value)));
       if (body.upstreamApiKey !== undefined) {
         const key = normalizeSecret(body.upstreamApiKey, '上游 API Key');
         if (key !== null) group.upstreamApiKey = key;
       }
-      for (const value of body.virtualApiKeys ?? []) addAccessKey(group, 'virtualApiKeys', value, label, body.expiresAt, body.tokenLimits);
+      for (const value of body.virtualApiKeys ?? []) addAccessKey(group, 'virtualApiKeys', value, label, body.expiresAt, body.tokenLimits, body.billingLimits);
       for (const value of body.apiKeys ?? []) addAccessKey(group, 'apiKeys', value, '直通 Key');
-      if (!keyCount(group)) generatedKey = addGeneratedVirtualKey(group, label, body.expiresAt, body.tokenLimits);
+      if (!keyCount(group)) generatedKey = addGeneratedVirtualKey(group, label, body.expiresAt, body.tokenLimits, body.billingLimits);
       if (!group.virtualApiKeys.length && Object.hasOwn(body, 'expiresAt')) throw httpError(400, 'MR Expires at 仅适用于 MR 虚拟 Key');
       if (!group.virtualApiKeys.length && Object.hasOwn(body, 'tokenLimits')) throw httpError(400, 'Token 限额仅适用于 MR 虚拟 Key');
+      if (!group.virtualApiKeys.length && Object.hasOwn(body, 'billingLimits')) throw httpError(400, '费用限额仅适用于 MR 虚拟 Key');
       raw.groups.push(group);
       return true;
     }, { label: 'group.create' });
@@ -77,7 +83,8 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
     const id = parts[2] ?? '';
     if (parts.length === 3 && id === 'discover' && method === 'POST') {
       const body = await readJson(req, 16 * 1024);
-      const result = await discoverUpstreamModels(body);
+      const route = normalizeRoute({baseURL:body.baseURL, auth:body.auth, project:body.project, organization:body.organization});
+      const result = await discoverUpstreamModels(body, {routeAuth:route.auth, routeContext:route});
       sendJson(res, 200, { ok: true, ...result });
       return;
     }
@@ -85,8 +92,13 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
       if (method === 'PATCH') {
         const body = await readJson(req);
         let targetId = id;
-        const result = await store.update((raw) => {
+        const result = await store.update((raw, before) => {
           const group = groupById(raw, id);
+          if (body.type !== undefined && body.type !== (group.type ?? 'standard')) throw httpError(400, '现有分组类型保持不变，请新建目标类型分组');
+          if (body.upstreams !== undefined) {
+            if (!isMergedGroup(group)) throw httpError(400, '共享池仅适用于 MergedGroup');
+            group.upstreams = normalizeUpstreams(body.upstreams, group.upstreams, resolvedGroupById(before.resolved, id)?.upstreams);
+          }
           if (body.newId !== undefined) {
             const nextId = assertGroupId(body.newId);
             if (nextId !== id && raw.groups.some(item => item.id === nextId)) throw httpError(409, '新的分组 ID 已存在');
@@ -138,17 +150,19 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
     if (parts.length === 4) {
       if (parts[3] === 'discover' && method === 'POST') {
         const body = await readJson(req, 16 * 1024);
-        if (!isObject(body) || Object.keys(body).some(field => field !== 'protocol')) throw httpError(400, '仅可指定已保存路由的 protocol，不能覆盖地址或密钥');
+        if (!isObject(body) || Object.keys(body).some(field => !['protocol', 'upstreamId'].includes(field))) throw httpError(400, '仅可指定已保存路由的 protocol 或 upstreamId，不能覆盖地址或密钥');
         const { resolved } = await store.readVersioned();
         const group = groupById(resolved, id);
-        const choices = PROTOCOLS.filter(protocol => group.routes?.[protocol]);
+        const entry = isMergedGroup(group) ? poolEntries(group, null).find(upstream => upstream.id === body.upstreamId) : null;
+        if (isMergedGroup(group) && !entry) throw httpError(400, '请选择共享池中已保存的上游');
+        const choices = entry ? [entry.protocol] : PROTOCOLS.filter(protocol => group.routes?.[protocol]);
         const protocol = body.protocol === undefined && choices.length === 1 ? choices[0] : body.protocol;
         if (!choices.includes(protocol)) throw httpError(400, '请选择分组中已保存的协议路由');
-        const route = group.routes[protocol];
+        const route = entry ? { ...entry, upstreamApiKey: entry.apiKeys[0] } : group.routes[protocol];
         const key = route.upstreamApiKey ?? group.upstreamApiKey;
         if (!key) throw httpError(400, '未配置上游 Key；管理台不会使用客户端 Key 进行模型发现');
-        const privateKeys = [group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []), ...Object.values(group.routes).map(r => r?.upstreamApiKey)].filter(secret => typeof secret === 'string');
-        const result = await discoverUpstreamModels({ baseURL: route.baseURL, upstreamApiKey: key, protocols: [protocol] }, { routeAuth: route.auth, privateKeys });
+        const privateKeys = [group.upstreamApiKey, ...(group.upstreams ?? []).flatMap(upstream => upstream.apiKeys), ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []), ...Object.values(group.routes ?? {}).map(r => r?.upstreamApiKey)].filter(secret => typeof secret === 'string');
+        const result = await discoverUpstreamModels({ baseURL: route.baseURL, upstreamApiKey: key, protocols: [protocol] }, { routeAuth: route.auth, routeContext: route, privateKeys });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -183,17 +197,19 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           clone.name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : (source.name ? source.name + ' 副本' : newId);
           clone.enabled = source.enabled !== false;
           clone.apiKeys = [];
+          if (body.upstreamApiKey) clone.upstreamApiKey = normalizeSecret(body.upstreamApiKey, '上游 API Key');
           clone.virtualApiKeys = [];
           delete clone.virtualKeyMeta;
           delete clone.apiKeyMeta;
           for (const key of body.apiKeys ?? []) addAccessKey(clone, 'apiKeys', key, '克隆');
           if (!keyCount(clone)) {
-            const hasKey = clone.upstreamApiKey || (clone.models ?? []).every(model => PROTOCOLS.some(protocol => (model.routes?.[protocol] ?? clone.routes?.[protocol])?.upstreamApiKey));
-            if (!hasKey) throw httpError(409, '源分组没有可复用的上游 Key；请先为克隆分组添加直通 Key');
-            addGeneratedVirtualKey(clone, '克隆默认密钥', body.expiresAt, body.tokenLimits);
+            const hasKey = isMergedGroup(clone) || clone.upstreamApiKey || (clone.models ?? []).every(model => PROTOCOLS.some(protocol => (model.routes?.[protocol] ?? clone.routes?.[protocol])?.upstreamApiKey));
+            if (!hasKey) throw httpError(409, '源分组没有可复用的上游 Key；请在克隆表单填写上游 Key');
+            addGeneratedVirtualKey(clone, '克隆默认密钥', body.expiresAt, body.tokenLimits, body.billingLimits);
           }
           if (!clone.virtualApiKeys.length && Object.hasOwn(body, 'expiresAt')) throw httpError(400, 'MR Expires at 仅适用于 MR 虚拟 Key');
           if (!clone.virtualApiKeys.length && Object.hasOwn(body, 'tokenLimits')) throw httpError(400, 'Token 限额仅适用于 MR 虚拟 Key');
+          if (!clone.virtualApiKeys.length && Object.hasOwn(body, 'billingLimits')) throw httpError(400, '费用限额仅适用于 MR 虚拟 Key');
           raw.groups.push(clone);
           return true;
         }, { label: 'group.clone' });
@@ -230,10 +246,10 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           const group = groupById(raw, id);
           group.virtualApiKeys ??= [];
           const value = body.key === undefined || body.key === null || body.key === '' ? null : normalizeSecret(body.key, '虚拟 Key');
-          if (value === null) newKey = addGeneratedVirtualKey(group, assertLabel(body.label) || '新密钥', body.expiresAt, body.tokenLimits);
+          if (value === null) newKey = addGeneratedVirtualKey(group, assertLabel(body.label) || '新密钥', body.expiresAt, body.tokenLimits, body.billingLimits);
           else {
             if (typeof value === 'string') newKey = value;
-            addAccessKey(group, 'virtualApiKeys', value, assertLabel(body.label), body.expiresAt, body.tokenLimits);
+            addAccessKey(group, 'virtualApiKeys', value, assertLabel(body.label), body.expiresAt, body.tokenLimits, body.billingLimits);
           }
           return true;
         }, { label: 'key.create' });
@@ -244,6 +260,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
       if (parts[3] === 'api-keys' && method === 'POST') {
         const body = await readJson(req);
         if (Object.hasOwn(body, 'tokenLimits')) throw httpError(400, 'Token 限额仅适用于 MR 虚拟 Key');
+        if (Object.hasOwn(body, 'billingLimits')) throw httpError(400, '费用限额仅适用于 MR 虚拟 Key');
         if (Object.hasOwn(body, 'expiresAt')) throw httpError(400, 'MR Expires at 仅适用于 MR 虚拟 Key');
         const result = await store.update((raw) => {
           const group = groupById(raw, id);
@@ -344,7 +361,6 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           const resolvedGroup = resolvedGroupById(before.resolved, id) ?? group;
           const found = findKeyEntry(group, resolvedGroup, 'virtualApiKeys', keyId);
           if (method === 'DELETE') {
-            if (keyCount(group) <= 1) throw httpError(409, '分组至少保留一个访问密钥');
             group.virtualApiKeys.splice(found.index, 1);
             removeKeyMeta(group, 'virtualApiKeys', keyId);
             return true;
@@ -355,6 +371,10 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
             group.virtualKeyMeta ??= {};
             const meta = group.virtualKeyMeta[keyId] ??= {};
             meta.tokenLimits = normalizeTokenLimits({ ...normalizeTokenLimits(meta.tokenLimits), ...body.tokenLimits });
+          }
+          if (Object.hasOwn(body, 'billingLimits')) {
+            group.virtualKeyMeta ??= {};
+            setBillingLimits(group.virtualKeyMeta[keyId] ??= {}, body.billingLimits);
           }
           if (Object.hasOwn(body, 'expiresAt')) {
             const expiresAt = normalizeMRExpiresAt(body.expiresAt);
@@ -371,13 +391,13 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         const keyId = parts[4];
         const body = method === 'PATCH' ? await readJson(req) : {};
         if (Object.hasOwn(body, 'tokenLimits')) throw httpError(400, 'Token 限额仅适用于 MR 虚拟 Key');
+        if (Object.hasOwn(body, 'billingLimits')) throw httpError(400, '费用限额仅适用于 MR 虚拟 Key');
         if (Object.hasOwn(body, 'expiresAt')) throw httpError(400, 'MR Expires at 仅适用于 MR 虚拟 Key');
         const result = await store.update((raw, before) => {
           const group = groupById(raw, id);
           const resolvedGroup = resolvedGroupById(before.resolved, id) ?? group;
           const found = findKeyEntry(group, resolvedGroup, 'apiKeys', keyId);
           if (method === 'DELETE') {
-            if (keyCount(group) <= 1) throw httpError(409, '分组至少保留一个访问密钥');
             group.apiKeys.splice(found.index, 1);
             removeKeyMeta(group, 'apiKeys', keyId);
             return true;
@@ -403,6 +423,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         const label = group.virtualKeyMeta?.[keyId]?.label ?? '轮换密钥';
         const expiresAt = normalizeMRExpiresAt(group.virtualKeyMeta?.[keyId]?.expiresAt);
         const tokenLimits = normalizeTokenLimits(group.virtualKeyMeta?.[keyId]?.tokenLimits);
+        const billingLimits = group.virtualKeyMeta?.[keyId]?.billingLimits;
         const tokenUsageId = group.virtualKeyMeta?.[keyId]?.tokenUsageId ?? createHash('sha256').update(found.resolved).digest('hex');
         newKey = 'mr-' + randomBytes(32).toString('hex');
         group.virtualApiKeys[found.index] = newKey;
@@ -411,6 +432,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         const newKeyId = createHash('sha256').update(newKey).digest('hex').slice(0, 16);
         group.virtualKeyMeta[newKeyId].expiresAt = expiresAt;
         Object.assign(group.virtualKeyMeta[newKeyId], { tokenLimits, tokenUsageId });
+        setBillingLimits(group.virtualKeyMeta[newKeyId], billingLimits);
         return true;
       }, { label: 'key.rotate' });
       auditEvent('key.rotate', id + '/virtual/' + keyId, true);

@@ -48,11 +48,11 @@ test('setup, password change and login preserve the same leading and trailing wh
 
 async function authHarness(fetch = async () => Response.json({ ok: true })) {
   const nodes = Object.fromEntries(['#app', '#auth-screen', '#auth-card', '#auth-reset-hint', '#modal-root', '#view'].map(id => [id, {
-    innerHTML: '', classList: classes(), querySelector: () => ({ querySelector: () => null }),
+    innerHTML: '', classList: classes(), querySelector: () => ({ querySelector: () => null, matches: () => false, focus() {} }),
   }]));
   const document = { body: { classList: classes() }, querySelector: s => nodes[s] ?? null, querySelectorAll: () => [] };
   const core = await browserModule('core.js', { document, fetch, setTimeout() {} });
-  const auth = await browserModule('auth.js', { ...core, setTimeout() {}, stopPolling() {}, standDownCrt() {}, toast() {} });
+  const auth = await browserModule('auth.js', { ...core, requestAnimationFrame: fn => fn(), setTimeout() {}, stopPolling() {}, standDownCrt() {}, stopEye() {}, toast() {} });
   const dialogs = await browserModule('dialogs.js', core);
   core.app.authenticated = true; core.app.csrf = 'old-session';
   core.app.data = { secret: 'synthetic' }; core.app.stats = {}; core.app.pendingImport = { secret: 'synthetic' };
@@ -155,4 +155,16 @@ test('navigation during state fetch preserves only the new page draft', async ()
   h.visible = [current]; h.app.route.id = 'new';
   pending.resolve(); await loading;
   assert.equal(h.visible[0], current);
+});
+
+test('saving settings refreshes that form while retaining other settings drafts', async () => {
+  const settings = form('settings');
+  const audit = form('settings-audit');
+  const limits = form('settings-admin-limits');
+  const h = await draftHarness([settings, audit, limits], [form('settings'), form('settings-audit'), form('settings-admin-limits')]);
+  h.document.activeElement = null;
+  await h.loadState({ preserveDrafts: true, savedForm: settings });
+  assert.notEqual(h.visible[0], settings);
+  assert.equal(h.visible[1], audit);
+  assert.equal(h.visible[2], limits);
 });

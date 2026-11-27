@@ -64,3 +64,20 @@ test('CLI missing environment credentials fails before writing any configuration
   assert.deepEqual(await readFile(f.path), before);
   await assert.rejects(stat(join(f.root, 'config/virtual-keys.private.json')), { code: 'ENOENT' });
 });
+
+test('CLI generates MergedGroup client keys without replacing its shared upstream pool', async t => {
+  const raw = { groups: [{ id: 'merged-cli', type: 'merged',
+    upstreams: [{ id: 'provider', protocol: 'chat', baseURL: 'http://127.0.0.1:1/v1', apiKeys: [{ env: ENV }, 'synthetic-second-provider-key'] }],
+    models: [{ id: 'model', upstreamIds: ['provider'] }],
+  }] };
+  const f = await fixture(t, raw);
+  const result = await f.run({ [ENV]: KEY });
+  const saved = JSON.parse(await readFile(f.path, 'utf8'));
+  assert.deepEqual(saved.groups[0].upstreams, raw.groups[0].upstreams);
+  assert.equal(saved.groups[0].upstreamApiKey, undefined);
+  assert.match(saved.groups[0].virtualApiKeys[0], /^mr-[a-f0-9]{64}$/);
+  assert.ok(!(result.stdout + result.stderr).includes(KEY));
+  const again = await f.run({ [ENV]: KEY });
+  assert.deepEqual(JSON.parse(await readFile(f.path, 'utf8')), saved);
+  assert.ok(!again.stdout.includes(saved.groups[0].virtualApiKeys[0]));
+});

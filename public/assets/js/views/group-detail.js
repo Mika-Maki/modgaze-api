@@ -1,4 +1,4 @@
-import { formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
+import { canCreateVirtualKey, hasActiveAccessKey, directKeyHint, formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
 /* ---------------- group detail ---------------- */
 function renderGroupDetailPage() {
   const group = findGroup(app.route.id);
@@ -18,7 +18,7 @@ function renderGroupDetailPage() {
   const content = tab === 'overview' ? groupOverviewTab(group, stats) : tab === 'routes' ? groupRoutesTab(group) : tab === 'models' ? groupModelsTab(group) : tab === 'keys' ? groupKeysTab(group) : groupTestTab(group);
   return '<div class="detail-head">' +
     '<div class="detail-title"><a class="back-btn" href="#/groups" aria-label="返回">' + icon('chevron-left') + '</a><div>' +
-    '<h1>' + esc(group.name) + ' <span class="badge ' + (group.enabled ? 'badge-green' : 'badge-red') + '"><i class="dot ' + (group.enabled ? 'dot-green' : 'dot-red') + '"></i>' + (group.enabled ? '运行中' : '已禁用') + '</span></h1>' +
+    '<h1><span class="group-name">' + esc(group.name) + '</span> <span class="badge ' + (group.enabled ? 'badge-green' : 'badge-red') + '"><i class="dot ' + (group.enabled ? 'dot-green' : 'dot-red') + '"></i>' + (group.enabled ? (hasActiveAccessKey(group) ? '已启用' : '已启用 · 无凭证，待添加 Key') : '已禁用') + '</span></h1>' +
     '<div class="meta"><code>' + esc(group.id) + '</code><span>·</span><span>' + group.models.length + ' 个模型</span><span>·</span>' + protoBadges(group.protocols) + '</div>' +
     '</div></div>' +
     '<div class="detail-actions">' +
@@ -39,17 +39,17 @@ function groupOverviewTab(group, stats) {
   }).join('');
   const errorRate = stats.requests ? ((stats.errors / stats.requests) * 100).toFixed(1) + '%' : '0%';
   return '<div class="overview-grid"><div class="settings-stack">' +
-    '<section class="panel credential-card"><div class="panel-head"><div><h2 class="panel-title">上游凭证</h2><p class="panel-sub">虚拟 Key 请求会被替换成这里的真实上游 Key</p></div><span class="badge ' + (upstream ? 'badge-green' : 'badge-amber') + '">' + (upstream ? (upstream.source === 'env' ? '环境变量' : '已配置') : '直传') + '</span></div>' +
-    '<div class="panel-body"><div class="secret-line"><code>' + (upstream ? esc(upstream.masked) : '未设置 group.upstreamApiKey') + '</code>' + (upstream ? '<span class="key-state badge badge-green">' + icon('shield') + ' 已配置</span>' : '<span class="key-state badge badge-amber">使用客户端 Key</span>') + '</div>' +
+    (group.type === 'merged' ? groupRoutesTab(group) : '<section class="panel credential-card"><div class="panel-head"><div><h2 class="panel-title">上游凭证</h2><p class="panel-sub">虚拟 Key 请求会被替换成这里的真实上游 Key</p></div><span class="badge ' + (upstream ? 'badge-green' : 'badge-amber') + '">' + (upstream ? (upstream.source === 'env' ? '环境变量' : '已配置') : '未设置') + '</span></div>' +
+    '<div class="panel-body"><div class="secret-line"><code>' + (upstream ? esc(upstream.masked) : '未设置 group.upstreamApiKey') + '</code>' + (upstream ? '<span class="key-state badge badge-green">' + icon('shield') + ' 已配置</span>' : '') + '</div>' +
     '<form class="key-form" data-form="upstream-key" data-group="' + esc(group.id) + '"><input class="input" type="password" name="upstreamApiKey" autocomplete="off" placeholder="输入新的上游 API Key（保存后仅显示尾号）"><button class="btn btn-primary" type="submit">' + icon('check') + ' 更新 Key</button></form>' +
     '<div class="form-error" role="alert"></div>' +
     '<div class="flex items-center justify-between mt-2"><span class="field-hint">配置文件权限 0600；接口永不回显完整上游 Key。</span>' + (upstream ? '<button class="btn btn-sm btn-ghost" data-action="clear-upstream-key" data-group="' + esc(group.id) + '">清除上游 Key</button>' : '') + '</div></div></section>' +
     '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">协议路由</h2><p class="panel-sub">分组级上游目标</p></div><a class="btn btn-sm btn-ghost" href="#/groups/' + encodeURIComponent(group.id) + '/routes">管理路由 ' + icon('chevron-right') + '</a></div>' +
-    '<div class="panel-body">' + (routeList ? '<div class="route-list">' + routeList + '</div>' : emptyState('还没有协议路由', '至少配置一个 chat / responses / messages 路由后，分组才能转发请求。', 'link', '添加路由', 'edit-route', { group: group.id, protocol: group.protocols[0] || 'chat' })) + '</div></section>' +
+    '<div class="panel-body">' + (routeList ? '<div class="route-list">' + routeList + '</div>' : emptyState('还没有协议路由', '至少配置一个 chat / responses / messages 路由后，分组才能转发请求。', 'link', '添加路由', 'edit-route', { group: group.id, protocol: group.protocols[0] || 'chat' })) + '</div></section>') +
     '</div><div class="settings-stack">' +
     groupLimitsPanel(group) +
     groupTokenPanel(group) +
-    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">分组脉冲</h2><p class="panel-sub">当前进程累计</p></div><span class="badge badge-cyan">' + icon('activity') + ' live</span></div><div class="panel-body"><div class="inline-stats"><div class="inline-stat"><b>' + fmtNum(stats.requests) + '</b><span>请求</span></div><div class="inline-stat"><b>' + fmtNum(stats.errors) + '</b><span>错误</span></div><div class="inline-stat"><b>' + errorRate + '</b><span>错误率</span></div></div><div class="divider" style="margin:16px 0"></div><div class="info-box">' + icon('key') + '<span>虚拟 Key 共 <b>' + group.virtualKeys.length + '</b> 个，直通 Key 共 <b>' + group.apiKeys.length + '</b> 个。虚拟 Key 会替换上游凭证；直通 Key 会原样发送到上游。</span></div></div></section>' +
+    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">分组脉冲</h2><p class="panel-sub">当前进程累计</p></div><span class="badge badge-cyan">' + icon('activity') + ' live</span></div><div class="panel-body"><div class="inline-stats"><div class="inline-stat"><b>' + fmtNum(stats.requests) + '</b><span>请求</span></div><div class="inline-stat"><b>' + fmtNum(stats.errors) + '</b><span>错误</span></div><div class="inline-stat"><b>' + errorRate + '</b><span>错误率</span></div></div><div class="divider" style="margin:16px 0"></div><div class="info-box">' + icon('key') + '<span>虚拟 Key 共 <b>' + group.virtualKeys.length + '</b> 个，直通 Key 共 <b>' + group.apiKeys.length + '</b> 个。' + directKeyHint(group) + '</span></div></div></section>' +
     '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">备注</h2><p class="panel-sub">用途、限流或维护提示</p></div></div><div class="panel-body"><form class="note-editor" data-form="group-note" data-group="' + esc(group.id) + '"><textarea class="textarea" name="note" placeholder="例如：官方 aihub 通道，月预算 200，仅用于 Grok / Kimi…">' + esc(group.note || '') + '</textarea><div class="flex justify-between items-center gap-2"><span class="field-hint">保存在本地配置中，不会发送给上游。</span><button class="btn btn-sm" type="submit">' + icon('check') + ' 保存备注</button></div><div class="form-error" role="alert"></div></form></div></section>' +
     '</div></div>';
 }
@@ -68,6 +68,7 @@ function groupLimitsPanel(group) {
 }
 
 function groupRoutesTab(group) {
+  if (group.type === 'merged') return '<section class="panel"><div class="panel-head"><h2>MergedGroup · 共享上游池</h2><button class="btn btn-sm" data-action="edit-group" data-group="' + esc(group.id) + '">管理共享池</button></div><div class="panel-body"><p>' + group.upstreams.length + ' 个上游 · ' + group.upstreams.reduce((n,u)=>n+u.apiKeys.length,0) + ' 个 Key</p>' + group.upstreams.map(u => '<div class="route-item">' + protoBadge(u.protocol) + '<span class="route-copy"><b>' + esc(u.name || u.id) + '</b><code>' + esc(u.baseURL) + '</code></span><span>' + (u.enabled === false ? '停用' : '启用') + ' · ' + u.apiKeys.length + ' 个 Key</span></div>').join('') + '</div></section>';
   const cards = PROTOCOLS.map(function (protocol) {
     const route = group.routes ? group.routes[protocol] : null;
     if (!route) {
@@ -81,7 +82,7 @@ function groupRoutesTab(group) {
 }
 
 function formatTokens(value) {
-  if (value === null || value === undefined) return '∞';
+  if (value === null || value === undefined) return '未声明';
   const number = Number(value);
   if (!Number.isFinite(number)) return '—';
   return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(number);
@@ -89,8 +90,8 @@ function formatTokens(value) {
 
 function groupModelsTab(group) {
   const rows = group.models.map(function (model) { return modelRow(group, model); }).join('');
-  const body = group.models.length ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>模型</th><th>上游名</th><th>上下文</th><th>最大输入</th><th>最大输出</th><th>输入</th><th>协议</th><th>路由覆盖</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : emptyState('还没有模型', '添加客户端可见的模型 ID，路由器会按分组路由转发。', 'database', '添加模型', 'new-model', { group: group.id });
-  return '<section class="panel"><div class="table-toolbar"><div><h2 class="panel-title">模型目录</h2><p class="panel-sub">客户端只能请求这里列出的模型。上下文与输出上限仅作为发现元数据。</p></div><div class="panel-actions"><button class="btn btn-sm" data-action="bulk-models" data-group="' + esc(group.id) + '">' + icon('upload') + ' 批量导入</button><button class="btn btn-sm btn-primary" data-action="new-model" data-group="' + esc(group.id) + '">' + icon('plus') + ' 添加模型</button></div></div>' + body + '<div class="panel-body" style="padding-top:0"><div class="info-box">' + icon('spark') + '<span>「∞」表示未声明上限，不是对上游实际能力的承诺。模型上下文与最大输出都是本地发现元数据，路由器不会截断请求或伪造 token 限制。</span></div></div></section>';
+  const body = group.models.length ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>模型</th><th>上游名</th><th>上下文</th><th>最大输入</th><th>最大输出</th><th>输入</th><th>协议</th><th>' + (group.type === 'merged' ? '共享上游' : '路由覆盖') + '</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : emptyState('还没有模型', '添加客户端可见的模型 ID，路由器会按分组路由转发。', 'database', '添加模型', 'new-model', { group: group.id });
+  return '<section class="panel"><div class="table-toolbar"><div><h2 class="panel-title">模型目录</h2><p class="panel-sub">客户端只能请求这里列出的模型。上下文与输出上限仅作为发现元数据。</p></div><div class="panel-actions"><button class="btn btn-sm" data-action="bulk-models" data-group="' + esc(group.id) + '">' + icon('upload') + ' 批量导入</button><button class="btn btn-sm btn-primary" data-action="new-model" data-group="' + esc(group.id) + '">' + icon('plus') + ' 添加模型</button></div></div>' + body + '</section>';
 }
 
 function modelRow(group, model) {
@@ -102,19 +103,23 @@ function modelRow(group, model) {
     '<td><span class="token-pill-inline" title="' + esc(model.maxInputTokens ?? '未声明') + '">' + esc(formatTokens(model.maxInputTokens)) + '</span></td>' +
     '<td><span class="token-pill-inline" title="' + esc(model.maxOutputTokens ?? '未声明') + '">' + esc(formatTokens(model.maxOutputTokens)) + '</span></td>' +
     '<td><div class="chip-row">' + inputTags + '</div></td>' +
-    '<td><div class="chip-row">' + protoBadges(model.effectiveProtocols || []) + '</div></td>' +
-    '<td>' + (routeCount ? '<span class="badge badge-purple">' + routeCount + ' 个覆盖</span>' : '<span class="faint tiny">跟随分组</span>') + (model.hasProvenance ? ' <span class="badge" title="保留导入的 provenance 元数据">meta</span>' : '') + '</td>' +
+    '<td><div class="chip-row">' + (protoBadges(model.effectiveProtocols) || '<span class="faint">无可用协议</span>') + '</div></td>' +
+    '<td>' + (group.type === 'merged' ? '<span class="badge">' + (model.upstreamIds?.length ? esc(model.upstreamIds.join('、')) : '全部共享上游') + '</span>' : routeCount ? '<span class="badge badge-purple">' + routeCount + ' 个覆盖</span>' : '<span class="faint tiny">跟随分组</span>') + (model.hasProvenance ? ' <span class="badge" title="保留导入的 provenance 元数据">meta</span>' : '') + '</td>' +
     '<td><div class="cell-actions"><button class="icon-btn" data-action="edit-model" data-group="' + esc(group.id) + '" data-model-id="' + esc(model.id) + '" title="编辑模型">' + icon('edit') + '</button><button class="icon-btn" data-action="delete-model" data-group="' + esc(group.id) + '" data-model-id="' + esc(model.id) + '" title="删除模型">' + icon('trash') + '</button></div></td></tr>';
 }
 
 function groupKeysTab(group) {
   const virtualRows = group.virtualKeys.map(function (key) { return keyRow(group, key, 'virtual'); }).join('');
   const apiRows = group.apiKeys.map(function (key) { return keyRow(group, key, 'api'); }).join('');
-  const virtualBody = virtualRows ? '<div class="key-list">' + virtualRows + '</div>' : emptyState('还没有虚拟 Key', '新建一个 mr- 开头的本地 Key，客户端就不会看到真实上游凭证。', 'key', '新建虚拟 Key', 'new-virtual-key', { group: group.id });
-  const apiBody = apiRows ? '<div class="key-list">' + apiRows + '</div>' : '<div class="empty-state" style="min-height:110px"><div class="empty-icon">' + icon('shield') + '</div><b>没有直通 Key</b><p>推荐只用虚拟 Key；直通 Key 会把客户端凭证直接交给上游。</p></div>';
+  const virtual = canCreateVirtualKey(group);
+  const virtualAction = virtual
+    ? '<button class="btn btn-sm btn-primary" data-action="new-virtual-key" data-group="' + esc(group.id) + '">' + icon('plus') + ' 新建虚拟 Key</button>'
+    : '<a class="btn btn-sm" href="#/groups/' + encodeURIComponent(group.id) + '/overview">配置上游 Key</a>';
+  const virtualBody = virtualRows ? '<div class="key-list">' + virtualRows + '</div>' : '<p class="field-hint">' + (virtual ? '还没有虚拟 Key。' : '为分组配置上游 Key，或为每条路由指定凭证后，即可生成虚拟 Key。') + '</p>';
+  const apiBody = apiRows ? '<div class="key-list">' + apiRows + '</div>' : '<p class="field-hint">还没有直通 Key。</p>';
   return '<div class="settings-stack">' +
-    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">虚拟 API Key</h2><p class="panel-sub">给本地客户端使用；路由器收到后替换为上游 Key，不会直传。</p></div><button class="btn btn-sm btn-primary" data-action="new-virtual-key" data-group="' + esc(group.id) + '">' + icon('plus') + ' 新建虚拟 Key</button></div><div class="panel-body">' + virtualBody + '</div></section>' +
-    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">直通 API Key</h2><p class="panel-sub">兼容旧客户端：请求中的 Key 会原样进入上游。通常不需要。</p></div><button class="btn btn-sm" data-action="new-api-key" data-group="' + esc(group.id) + '">' + icon('plus') + ' 添加直通 Key</button></div><div class="panel-body">' + apiBody + '</div></section></div>';
+    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">虚拟 API Key</h2><p class="panel-sub">给客户端使用，转发时替换为上游凭证。</p></div>' + virtualAction + '</div><div class="panel-body">' + virtualBody + '</div></section>' +
+    '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">直通 API Key</h2><p class="panel-sub">' + directKeyHint(group) + '</p></div><button class="btn btn-sm" data-action="new-api-key" data-group="' + esc(group.id) + '">' + icon('plus') + ' 添加直通 Key</button></div><div class="panel-body">' + apiBody + '</div></section></div>';
 }
 
 function keyRow(group, key, source) {
@@ -125,14 +130,15 @@ function keyRow(group, key, source) {
     ? (expiryDate.getTime() <= Date.now() ? '已过期 · ' : '到期 · ') + expiryDate.toLocaleString()
     : '永不过期';
   const search = [key.label, key.masked, key.id, group.id, group.name, typeLabel].join(' ').toLowerCase();
-  const actions = '<button class="icon-btn" data-action="edit-key-label" data-key-id="' + esc(key.id) + '" data-source="' + source + '" data-group="' + esc(group.id) + '" title="' + (source === 'virtual' ? '编辑标签与到期时间' : '重命名') + '">' + icon('edit') + '</button>' +
-    (source === 'virtual' ? '<button class="icon-btn" data-action="rotate-key" data-key-id="' + esc(key.id) + '" data-group="' + esc(group.id) + '" title="轮换">' + icon('rotate') + '</button>' : '') +
+  const actions = '<button class="icon-btn" data-action="edit-key-label" data-key-id="' + esc(key.id) + '" data-source="' + source + '" data-group="' + esc(group.id) + '" title="' + (source === 'virtual' ? '编辑标签、到期时间与额度' : '重命名') + '">' + icon('edit') + '</button>' +
+    (source === 'virtual' ? '<button class="btn btn-sm" data-action="key-usage" data-key-id="' + esc(key.id) + '" data-group="' + esc(group.id) + '" title="查看用量与费用" aria-label="查看用量与费用">' + icon('activity') + ' 用量与费用</button>' : '') +
+    (source === 'virtual' && key.source === 'env' ? '<span class="badge" title="请更新环境变量并重启服务">轮换：更新环境变量</span>' : source === 'virtual' ? '<button class="icon-btn" data-action="rotate-key" data-key-id="' + esc(key.id) + '" data-group="' + esc(group.id) + '" title="轮换">' + icon('rotate') + '</button>' : '') +
     '<button class="icon-btn" data-action="delete-key" data-key-id="' + esc(key.id) + '" data-source="' + source + '" data-group="' + esc(group.id) + '" title="删除">' + icon('trash') + '</button>';
   const secretControls = revealable ? '<button class="icon-btn" data-action="reveal-key" data-key-id="' + esc(key.id) + '" title="显示 / 隐藏">' + icon('eye') + '</button><button class="icon-btn" data-action="copy-key" data-key-id="' + esc(key.id) + '" title="复制">' + icon('copy') + '</button>' : '<span class="badge">不可读取</span>';
   return '<div class="key-row" data-key-row data-key-id="' + esc(key.id) + '" data-search="' + esc(search) + '">' +
     '<div class="key-label"><b>' + esc(key.label || typeLabel + ' Key') + '</b><span>' + (key.source === 'env' ? 'env · ' + esc(key.env || '') : typeLabel + ' · 内联') + '</span></div>' +
     '<div class="key-secret"><code data-key-text="' + esc(key.id) + '">' + esc(key.masked) + '</code>' + secretControls + '</div>' +
-    '<div class="key-meta"><span>' + (key.createdAt ? timeAgo(key.createdAt) : '创建时间未知') + '</span><span>' + (source === 'virtual' ? esc(expiryLabel) : '直通上游') + '</span></div>' +
+    '<div class="key-meta"><span>' + (key.createdAt ? timeAgo(key.createdAt) : '创建时间未知') + '</span><span>' + (source === 'virtual' ? esc(expiryLabel) : '客户端凭证') + '</span></div>' +
     '<div class="key-actions">' + actions + '</div></div>';
 }
 

@@ -9,11 +9,67 @@ export const redactFernet = text => text.replace(envelope, '[REDACTED]');
 const privateType = type => type === 'codex.rate_limits' || type === 'codex.response.metadata';
 const suspect = /codex|encrypted_content|encrypted_function_args|plan_type|gAAAAA|\\u/i;
 const omitted = Symbol('omitted');
+const encryptedItems = new Set(['message', 'reasoning', 'compaction', 'agent_message']);
+const responseEvents = new Set(['response.created', 'response.in_progress', 'response.completed',
+  'response.failed', 'response.incomplete', 'response.queued', 'response.cancelled']);
+
+// Only protocol slots may carry opaque payloads. A similarly named field in
+// metadata, an error or assistant text must not acquire this exemption. The
+// parsed shape supplies discriminators even when they follow the payload.
+function payloadSlot(slot, node, key) {
+  if (slot === 'opaque') return 'opaque';
+  if (slot === 'anthropic-parts') return 'anthropic-part';
+  if (slot === 'items') return 'item';
+  if (slot === 'parts') return 'part';
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return '';
+  if (slot === 'anthropic-root' || slot === 'anthropic-message') {
+    if (node.type === 'message' && node.role === 'assistant' && key === 'content') return 'anthropic-parts';
+    if (slot === 'anthropic-root') {
+      if (node.type === 'message_start' && key === 'message') return 'anthropic-message';
+      if (node.type === 'content_block_start' && key === 'content_block') return 'anthropic-part';
+      if (node.type === 'content_block_delta' && key === 'delta') return 'anthropic-delta';
+    }
+    return '';
+  }
+  if (slot === 'anthropic-part' && (
+    (node.type === 'thinking' && key === 'signature') ||
+    (node.type === 'redacted_thinking' && key === 'data') ||
+    (['tool_use','server_tool_use'].includes(node.type) && key === 'input'))) return 'opaque';
+  if (slot === 'anthropic-delta' && ((node.type === 'signature_delta' && key === 'signature') ||
+    (node.type === 'input_json_delta' && key === 'partial_json'))) return 'opaque';
+  const type = node.type;
+  if (slot === 'root' || slot === 'response') {
+    if (key === 'output' && Array.isArray(node.output) && !type &&
+        (!node.object || ['response', 'response.compaction'].includes(node.object))) return 'items';
+    if (key === 'data' && node.object === 'list' && Array.isArray(node.data)) return 'items';
+  }
+  if (slot === 'root') {
+    if (key === 'response' && responseEvents.has(type)) return 'response';
+    if (key === 'item' && ['response.output_item.added', 'response.output_item.done'].includes(type)) return 'item';
+    if (key === 'part' && ['response.content_part.added', 'response.content_part.done'].includes(type)) return 'part';
+    if (typeof node[key] === 'string' && (
+      (type === 'response.function_call_arguments.delta' && key === 'delta') ||
+      (type === 'response.function_call_arguments.done' && key === 'arguments') ||
+      (type === 'response.custom_tool_call_input.delta' && key === 'delta') ||
+      (type === 'response.custom_tool_call_input.done' && key === 'input'))) return 'opaque';
+  }
+  if (slot === 'root' || slot === 'item') {
+    if (typeof node[key] === 'string' && (
+      (type === 'function_call' && key === 'arguments') ||
+      (type === 'custom_tool_call' && key === 'input') ||
+      (encryptedItems.has(type) && key === 'encrypted_content'))) return 'opaque';
+    if (['function_call', 'custom_tool_call'].includes(type) && key === 'encrypted_function_args' &&
+        Array.isArray(node[key]) && node[key].every(v => typeof v === 'string')) return 'opaque';
+    if (['message', 'agent_message'].includes(type) && key === 'content' && Array.isArray(node.content)) return 'parts';
+  }
+  if (slot === 'part' && type === 'encrypted_content' && key === 'encrypted_content' && typeof node[key] === 'string') return 'opaque';
+  return '';
+}
 
 // Preserve the wire spelling of retained scalars, including large numbers and
 // duplicate keys. Inspect every member, even one shadowed by a later duplicate.
-export function cleanResponseJSON(source, instructionsEcho) {
-  JSON.parse(source); // Invalid input is never used as a fallback.
+export function cleanResponseJSON(source, instructionsEcho, { preserveProtocolPayloads = false, protocol = 'responses' } = {}) {
+  const parsed = JSON.parse(source); // Invalid input is never used as a fallback.
   if (!instructionsEcho && !suspect.test(source)) return source;
   const tokens = /"(?:[^"\\]|\\.)*"|[^\s{},:\[\]"]+|[{},:\[\]]/gy;
   let at = 0;
@@ -25,15 +81,15 @@ export function cleanResponseJSON(source, instructionsEcho) {
     at = tokens.lastIndex;
     return match[0];
   }
-  function read(first, parent, depth) {
+  function read(first, parent, depth, shape, slot) {
     if (depth > 256) throw Error('Upstream JSON nesting limit');
     if (first !== '{' && first !== '[') {
-      if (!first.startsWith('"')) return first;
+      if (!first.startsWith('"') || slot === 'opaque') return first;
       const value = JSON.parse(first), clean = redactFernet(value);
       return clean === value ? first : JSON.stringify(clean);
     }
     const start = at - 1, object = first === '{', end = object ? '}' : ']';
-    let next = take(), changed = false, internal = false, runStart = -1, runEnd;
+    let next = take(), changed = false, internal = false, runStart = -1, runEnd, index = 0;
     const parts = [];
     // Retain each unchanged run as one source slice, even if it contains a million numbers.
     function finishRun() {
@@ -47,7 +103,9 @@ export function cleanResponseJSON(source, instructionsEcho) {
       const valueStart = at - before.length;
       if (key === 'type' && before.startsWith('"') && privateType(JSON.parse(before))) internal = true;
       const name = key.toLowerCase();
-      let value = read(before, parent === 'codex' && name === 'response' ? 'codex.response' : name, depth + 1);
+      const childKey = object ? key : index++;
+      let value = read(before, parent === 'codex' && name === 'response' ? 'codex.response' : name, depth + 1,
+        shape?.[childKey], payloadSlot(slot, shape, childKey));
       if (instructionsEcho && name === 'instructions' && (depth === 0 || (depth === 1 && parent === 'response'))) {
         const caller = publicInstructions(before.startsWith('"') ? JSON.parse(before) : null, instructionsEcho);
         value = JSON.stringify(caller === null ? null : redactFernet(caller));
@@ -67,16 +125,17 @@ export function cleanResponseJSON(source, instructionsEcho) {
       next = take();
       if (next === ',') next = take();
     }
+    if (slot === 'opaque') return source.slice(start,at);
     if (internal) return omitted;
     if (!changed) return source.slice(start,at);
     finishRun(); return first + parts.join(',') + end;
   }
-  const first = take(), start = at - first.length, clean = read(first,'',0);
+  const first = take(), start = at - first.length, clean = read(first,'',0,parsed,preserveProtocolPayloads ? (protocol === 'messages' ? 'anthropic-root' : 'root') : '');
   return clean === omitted ? null : source.slice(0,start) + clean + source.slice(at);
 }
 
 const mediaType = contentType => contentType.split(';',1)[0].trim().toLowerCase();
-export function responsePrivacyStream(contentType, maxBytes, instructionsEcho) {
+export function responsePrivacyStream(contentType, maxBytes, instructionsEcho, options) {
   const type = mediaType(contentType);
   const sse = type === 'text/event-stream';
   if (!sse && !/^application\/(?:[a-z0-9.+-]+\+)?json$/.test(type)) return null;
@@ -91,23 +150,27 @@ export function responsePrivacyStream(contentType, maxBytes, instructionsEcho) {
   function emit(self) {
     const frame = chunks.join(''); chunks = []; bytes = 0;
     if (!frame) return;
-    if (!sse) { const result = (instructionsEcho || suspect.test(frame)) ? cleanResponseJSON(frame, instructionsEcho) : frame; self.push(result ?? '{}'); return; }
+    if (!sse) { const result = (instructionsEcho || suspect.test(frame)) ? cleanResponseJSON(frame, instructionsEcho, options) : frame; self.push(result ?? '{}'); return; }
     const lines = frame.split(/\r\n|[\r\n]/), fields = [], data = [];
+    let fieldsChanged = false;
     for (const line of lines) {
       const colon = line.indexOf(':'), key = colon < 0 ? line : line.slice(0,colon);
       const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /,'');
       if (key === 'event' && privateType(value)) return;
-      if (key === 'data') data.push(value); else if (line) fields.push(redactFernet(line));
+      if (key === 'data') data.push(value); else if (line) {
+        const clean = redactFernet(line);
+        fieldsChanged ||= clean !== line; fields.push(clean);
+      }
     }
     const raw = data.join('\n');
     // Non-JSON keepalives and [DONE] are legal SSE payloads. Never echo a
     // malformed metadata-looking payload, even if it has no event header.
     let clean = raw;
-    if ((instructionsEcho || suspect.test(raw)) && raw.trimStart().match(/^[{["-]/)) {
-      try { clean = cleanResponseJSON(raw, instructionsEcho); } catch { return; }
+    if (raw !== '[DONE]' && (instructionsEcho || suspect.test(raw)) && raw.trimStart().match(/^[{["-]/)) {
+      try { clean = cleanResponseJSON(raw, instructionsEcho, options); } catch { return; }
     } else clean = redactFernet(raw);
     if (clean === null) return;
-    if (raw === clean && redactFernet(frame) === frame) { self.push(frame); return true; }
+    if (raw === clean && !fieldsChanged) { self.push(frame); return true; }
     if (data.length) for (const line of clean.split('\n')) fields.push('data: ' + line);
     self.push(fields.join('\n') + '\n\n');
   }

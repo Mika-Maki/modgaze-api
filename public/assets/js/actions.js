@@ -1,5 +1,5 @@
 import {
-  $, $$, icon, esc, app, api, closeModal, toast, dismissToast, findGroup, findKey,
+  readableError, parseEditableJson, $, $$, icon, esc, app, api, closeModal, toast, dismissToast, findGroup, findKey,
   confirmModal, openModal, routerV1, copyToClipboard, downloadText, toggleTheme, copyEndpoint, PROTOCOL_LABEL,
 } from './core.js';
 import { loadState, loadTokenBackups, createTokenBackup } from './data.js';
@@ -8,7 +8,7 @@ import { navigate, navigateFromHub, render, showOffline } from './router.js';
 import { filterGroups } from './views/groups.js';
 import {
   openCommandPalette, openCreateGroupModal, openEditGroupModal, openRouteModal, openModelModal,
-  openBulkModelsModal, openVirtualKeyModal, openApiKeyModal, openKeyLabelModal, openCloneModal, openBackupModal, openSecretModal, passwordPrompt,
+  openBulkModelsModal, openKeyUsageModal, openVirtualKeyModal, openApiKeyModal, openKeyLabelModal, openCloneModal, openBackupModal, openSecretModal, passwordPrompt,
 } from './dialogs.js';
 
 function closeSidebar() {
@@ -23,14 +23,14 @@ function report(error) {
   if (!error) return;
   if (error.network) { showOffline('管理服务连接中断，请检查服务状态'); toast('无法连接管理服务', 'error'); return; }
   if (error.status === 401) return;
-  toast(error.message || '操作失败', 'error');
+  toast(readableError(error), 'error');
 }
 function parseImportConfig() {
   const textarea = $('#config-import');
-  const text = textarea ? textarea.value.trim() : '';
+  const text = textarea ? textarea.value : '';
   if (!text) throw new Error('请先粘贴或选择一个配置 JSON 文件');
-  try { return JSON.parse(text); }
-  catch { throw new Error('配置不是合法 JSON'); }
+  try { return parseEditableJson(text, '配置'); }
+  catch (error) { textarea?.focus(); if (Number.isInteger(error.offset)) textarea?.setSelectionRange(error.offset, error.offset); throw error; }
 }
 function showImportError(message) {
   const target = $('#import-error');
@@ -60,7 +60,7 @@ async function validateImport() {
     app.pendingImport = config;
     renderImportPreview(result);
     toast('配置校验通过', 'info');
-  } catch (error) { showImportError(error.message); }
+  } catch (error) { showImportError(readableError(error)); }
 }
 
 async function importConfig() {
@@ -83,7 +83,7 @@ async function importConfig() {
     $('#import-preview')?.classList.add('hidden');
     toast('配置已导入并热重载');
     if (result.restartRequired?.length) toast('部分设置需要重启后生效', 'info', result.restartRequired.join('、'));
-  } catch (error) { showImportError(error.message); }
+  } catch (error) { showImportError(readableError(error)); }
 }
 
 async function exportKeys() {
@@ -136,7 +136,7 @@ async function clearUpstreamKey(id) {
   if (!group) return;
   const ok = await confirmModal({
     title: '清除上游 Key', danger: true,
-    message: '清除后，该分组的虚拟 Key 必须依赖每个路由自己的上游 Key，否则保存会失败。客户端直通 Key 将原样转发。',
+    message: '清除后，该分组的虚拟 Key 必须依赖每个路由自己的上游 Key，否则保存会失败。缺少路由级 Key 时，直通请求使用客户端的 Key。',
     confirmLabel: '清除 Key',
   });
   if (!ok) return;
@@ -287,7 +287,15 @@ async function restoreBackup(name) {
     confirmLabel: '恢复备份',
   });
   if (!ok) return;
-  await api('/api/backups/' + encodeURIComponent(name) + '/restore', { method: 'POST', body: {} });
+  try {
+    await api('/api/backups/' + encodeURIComponent(name) + '/restore', { method: 'POST', body: {} });
+    if (app.backupErrors) delete app.backupErrors[name];
+  } catch (error) {
+    app.backupErrors ||= {};
+    app.backupErrors[name] = { action: 'restore-backup', message: readableError(error) };
+    render();
+    return;
+  }
   await loadState();
   toast('配置已从备份恢复');
 }
@@ -298,7 +306,15 @@ async function deleteBackup(name) {
     confirmLabel: '删除备份',
   });
   if (!ok) return;
-  await api('/api/backups/' + encodeURIComponent(name), { method: 'DELETE' });
+  try {
+    await api('/api/backups/' + encodeURIComponent(name), { method: 'DELETE' });
+    if (app.backupErrors) delete app.backupErrors[name];
+  } catch (error) {
+    app.backupErrors ||= {};
+    app.backupErrors[name] = { action: 'delete-backup', message: readableError(error) };
+    render();
+    return;
+  }
   await loadState();
   toast('备份已删除');
 }
@@ -397,6 +413,7 @@ async function runAction(action, element, event) {
   if (action === 'bulk-models') { const group = findGroup(groupId); if (group) openBulkModelsModal(group); return; }
   if (action === 'new-virtual-key') { openVirtualKeyModal(groupId || ''); return; }
   if (action === 'new-api-key') { openApiKeyModal(groupId || ''); return; }
+  if (action === 'key-usage') { const key = findGroup(groupId)?.virtualKeys?.find(item => item.id === element.dataset.keyId); if (key) openKeyUsageModal(key, groupId); return; }
   if (action === 'edit-key-label') { const key = findKey(element.dataset.keyId); if (key) openKeyLabelModal(key, element.dataset.source, groupId); return; }
   if (action === 'reveal-key') { revealKey(element.dataset.keyId); return; }
   if (action === 'copy-key') { await copyKey(element.dataset.keyId); return; }

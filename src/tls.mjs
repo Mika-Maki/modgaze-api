@@ -2,14 +2,12 @@ import https from 'node:https';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createSecureContext } from 'node:tls';
+import { validateTLSConfig } from './listener-config.mjs';
 
 export async function loadTLS(config, configPath) {
-  if (config === undefined || config === false || config?.enabled === false) return null;
-  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid HTTPS configuration');
-  const host = config.host ?? '127.0.0.1';
-  const port = config.port ?? 8443;
-  if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid HTTPS listener');
-  if (typeof config.keyFile !== 'string' || typeof config.certFile !== 'string') throw new Error('HTTPS requires keyFile and certFile');
+  const listener = validateTLSConfig(config);
+  if (!listener) return null;
+  const { host, port } = listener;
   const keyPath = resolve(dirname(configPath), config.keyFile);
   const certPath = resolve(dirname(configPath), config.certFile);
   const info = await stat(keyPath);

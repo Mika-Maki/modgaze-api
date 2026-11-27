@@ -2,13 +2,15 @@ import { applyModelOptions } from './model-options.mjs';
 import { createHash } from 'node:crypto';
 import { hasReasoningPreset } from './reasoning-presets.mjs';
 import {
-  atomicWriteConfig, atomicWriteConfigBytes, createBackup, listBackups, readBackup, removeBackup, readRawConfig, readConfigBytes, validateConfig,
+  atomicWriteConfig, atomicWriteConfigBytes, createBackup, listBackups, readBackup, removeBackup, readRawConfig, readConfigBytes, validateConfig, validateStartupConfig,
 } from './config.mjs';
 import { PROTOCOLS } from './router.mjs';
 import { normalizeGroupRateLimits, normalizeRateLimits } from './rate-limit.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
 import { normalizeAuditConfig } from './request-audit.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
+import { normalizePricing, normalizeBillingLimits } from './billing.mjs';
+import { availableRoutes } from './merged-group.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const DANGEROUS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -76,7 +78,10 @@ export function listGroupKeys(rawGroup, resolvedGroup, field) {
       masked: isEnv ? 'env:' + entry.env : maskSecret(resolved),
       label: typeof info.label === 'string' ? info.label : null,
       createdAt: typeof info.createdAt === 'string' ? info.createdAt : null,
-      ...(field === 'virtualApiKeys' ? { expiresAt: normalizeMRExpiresAt(info.expiresAt), tokenLimits: normalizeTokenLimits(info.tokenLimits) } : {}),
+      ...(field === 'virtualApiKeys' ? {
+        expiresAt: normalizeMRExpiresAt(info.expiresAt), tokenLimits: normalizeTokenLimits(info.tokenLimits),
+        billingLimits: normalizeBillingLimits(info.billingLimits),
+      } : {}),
     };
   });
 }
@@ -89,6 +94,8 @@ function sanitizeModel(model, group) {
     routes[protocol] = {
       baseURL: route.baseURL,
       auth: route.auth ?? null,
+      project: route.project ?? null,
+      organization: route.organization ?? null,
       key: describeSecret(route.upstreamApiKey),
     };
   }
@@ -97,6 +104,7 @@ function sanitizeModel(model, group) {
     name: model.name ?? null,
     upstreamModel: model.upstreamModel ?? null,
     systemPrompt: model.systemPrompt ?? null,
+    pricing: normalizePricing(model.pricing),
     responseCompatibility: model.responseCompatibility ?? false,
     fernetKeyEnv: model.fernetKeyEnv ?? null,
     contextWindow: model.contextWindow ?? null,
@@ -112,7 +120,8 @@ function sanitizeModel(model, group) {
     metadataSource: model.metadataSource ?? null,
     providerCompat: model.providerCompat ?? null,
     routes,
-    effectiveProtocols: PROTOCOLS.filter(protocol => routes[protocol] || group.routes?.[protocol]),
+    upstreamIds: model.upstreamIds ?? [],
+    effectiveProtocols: PROTOCOLS.filter(protocol => availableRoutes(model, group, protocol).length),
     hasProvenance: Boolean(model.provenance || model.sourceMetadata),
   };
 }
@@ -125,21 +134,40 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
     routes[protocol] = {
       baseURL: route.baseURL,
       auth: route.auth ?? (protocol === 'google' ? 'x-goog-api-key' : protocol === 'messages' ? 'x-api-key' : 'bearer'),
+      project: route.project ?? null,
+      organization: route.organization ?? null,
       key: describeSecret(route.upstreamApiKey),
     };
   }
   const models = (rawGroup.models ?? []).map(model => sanitizeModel(model, rawGroup));
   const virtualKeys = listGroupKeys(rawGroup, resolvedGroup, 'virtualApiKeys');
   const apiKeys = listGroupKeys(rawGroup, resolvedGroup, 'apiKeys');
-  const protocols = PROTOCOLS.filter(protocol => routes[protocol] || models.some(model => model.routes[protocol]));
+  const protocols = PROTOCOLS.filter(protocol => routes[protocol] || rawGroup.models?.some(model =>
+    availableRoutes(model, rawGroup, protocol, { ignoreSupported: true }).length));
+  const upstreams = (rawGroup.upstreams ?? []).map(upstream => {
+    const resolved = resolvedGroup.upstreams?.find(item => item.id === upstream.id) ?? upstream;
+    return {
+      id: upstream.id, name: upstream.name ?? upstream.id, protocol: upstream.protocol,
+      baseURL: upstream.baseURL, auth: upstream.auth ?? (upstream.protocol === 'google' ? 'x-goog-api-key' : upstream.protocol === 'messages' ? 'x-api-key' : 'bearer'),
+      project: upstream.project ?? null,
+      organization: upstream.organization ?? null,
+      enabled: upstream.enabled !== false,
+      apiKeys: (upstream.apiKeys ?? []).map((key, index) => ({
+        id: hashKey(resolved.apiKeys?.[index] ?? key), ...describeSecret(key),
+      })),
+      keyCount: upstream.apiKeys?.length ?? 0,
+    };
+  });
   return {
     id: rawGroup.id,
+    type: rawGroup.type ?? 'standard',
     name: typeof rawGroup.name === 'string' && rawGroup.name ? rawGroup.name : rawGroup.id,
     note: typeof rawGroup.note === 'string' ? rawGroup.note : '',
     enabled: rawGroup.enabled !== false,
     rateLimits: normalizeGroupRateLimits(rawGroup.rateLimits),
     upstreamKey: describeSecret(rawGroup.upstreamApiKey),
     routes,
+    upstreams,
     models,
     virtualKeys,
     apiKeys,
@@ -149,6 +177,8 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
       routes: Object.keys(routes).length,
       virtualKeys: virtualKeys.length,
       apiKeys: apiKeys.length,
+      upstreams: upstreams.length,
+      upstreamKeys: upstreams.reduce((count, upstream) => count + upstream.keyCount, 0),
     },
   };
 }
@@ -178,6 +208,8 @@ export function sanitizeSettings(raw, compiled, runtime = {}) {
 export function friendlyError(error) {
   const raw = error instanceof Error ? error.message : String(error);
   const table = [
+    [/Invalid group type/i, '分组类型必须是 standard 或 merged'],
+    [/MergedGroup|upstream pool|upstreamIds/i, '共享池配置无效：检查上游 ID、协议、URL、密钥，以及模型绑定的可用上游'],
     [/At least one key group is required/i, '至少保留一个上游分组'],
     [/Invalid or duplicate group id/i, '分组 ID 为空或重复'],
     [/Invalid group enabled flag/i, '分组启用状态必须是布尔值'],
@@ -280,6 +312,12 @@ export function normalizeRoute(route, existing, name = '路由') {
     else if (['bearer', 'x-api-key', 'x-goog-api-key'].includes(route.auth)) merged.auth = route.auth;
     else throw httpError(400, '鉴权方式只能是 bearer、x-api-key 或 x-goog-api-key');
   }
+  for (const field of ['project', 'organization']) {
+    if (route[field] === undefined) continue;
+    if (route[field] === null || route[field] === '') delete merged[field];
+    else if (typeof route[field] !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(route[field])) throw httpError(400, field + ' 必须是 1–256 个可打印 ASCII 字符（不含空格）');
+    else merged[field] = route[field];
+  }
   const key = normalizeSecret(route.upstreamApiKey, '路由级上游 Key');
   if (key !== undefined) {
     if (key === null) delete merged.upstreamApiKey;
@@ -289,12 +327,66 @@ export function normalizeRoute(route, existing, name = '路由') {
   return merged;
 }
 
+// A whole-pool edit retains keys by opaque ID; secret values never round-trip
+// through the browser. Omitted apiKeys preserves the existing entry's keys.
+export function normalizeUpstreams(values, existing = [], resolved = existing) {
+  if (!Array.isArray(values) || !values.length) throw httpError(400, '共享池至少需要一个上游');
+  const seen = new Set();
+  return values.map(value => {
+    if (!isObject(value)) throw httpError(400, '上游必须是 JSON 对象');
+    const id = assertGroupId(value.id);
+    if (seen.has(id)) throw httpError(400, '上游 ID 重复：' + id);
+    seen.add(id);
+    const previous = existing.find(item => item.id === id);
+    const oldResolved = resolved.find(item => item.id === id) ?? previous;
+    const upstream = previous ? structuredClone(previous) : { id };
+    if (value.protocol !== undefined) upstream.protocol = value.protocol;
+    if (!PROTOCOLS.includes(upstream.protocol)) throw httpError(400, '上游协议无效');
+    if (value.name !== undefined) {
+      if (typeof value.name !== 'string' || value.name.length > 80) throw httpError(400, '上游名称不能超过 80 字符');
+      upstream.name = value.name.trim();
+    }
+    if (value.enabled !== undefined) {
+      if (typeof value.enabled !== 'boolean') throw httpError(400, 'enabled 必须是布尔值');
+      upstream.enabled = value.enabled;
+    }
+    const route = normalizeRoute({ baseURL: value.baseURL, auth: value.auth, project: value.project, organization: value.organization }, upstream);
+    upstream.baseURL = route.baseURL;
+    if (route.auth) upstream.auth = route.auth;
+    else delete upstream.auth;
+    for (const field of ['project', 'organization']) {
+      if (route[field] !== undefined) upstream[field] = route[field];
+      else delete upstream[field];
+    }
+    if (value.apiKeys !== undefined) {
+      if (!Array.isArray(value.apiKeys)) throw httpError(400, 'apiKeys 必须是数组');
+      upstream.apiKeys = value.apiKeys.map(key => {
+        if (isObject(key) && Object.hasOwn(key, 'id')) {
+          const index = oldResolved?.apiKeys?.findIndex(secret => hashKey(secret) === key.id) ?? -1;
+          if (index < 0) throw httpError(409, '共享池密钥已变化，请刷新后重试');
+          return structuredClone(previous.apiKeys[index]);
+        }
+        const normalized = normalizeSecret(key, '上游 API Key');
+        if (!normalized) throw httpError(400, '上游 API Key 不能为空');
+        return normalized;
+      });
+    }
+    if (!upstream.apiKeys?.length) throw httpError(400, '每个上游至少配置一个 API Key');
+    return upstream;
+  });
+}
+
 export function normalizeModel(body, existing = null) {
   assertSafeKeys(body);
   if (!isObject(body)) throw httpError(400, '模型必须是一个 JSON 对象');
   const model = existing ? structuredClone(existing) : {};
   if (body.id !== undefined) model.id = assertModelId(body.id);
   else if (!existing) throw httpError(400, '模型 ID 不能为空');
+  if (body.upstreamIds !== undefined) {
+    if (body.upstreamIds === null) delete model.upstreamIds;
+    else if (!Array.isArray(body.upstreamIds) || body.upstreamIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id))) throw httpError(400, 'upstreamIds 必须是上游 ID 数组');
+    else model.upstreamIds = [...new Set(body.upstreamIds)];
+  }
 
   try { applyModelOptions(model, body); } catch (error) { throw httpError(400, error.message); }
   const optionalStrings = ['name', 'upstreamModel', 'metadataSource'];
@@ -435,6 +527,7 @@ export class ConfigStore {
     return this.enqueue(async () => {
       this.#expiryCache = null;
       const snapshot = await this.read();
+      await validateStartupConfig(snapshot.raw, this.configPath, this.startupOptions);
       await this.reload(snapshot.resolved);
       this.lastApplied = structuredClone(snapshot);
       this.revision += 1;
@@ -451,14 +544,10 @@ export class ConfigStore {
   async apply(raw, before, label, previousBytes) {
     this.#expiryCache = null;
     const previousRuntime = this.lastApplied ?? before;
-    if (raw.adminPort !== undefined && (!Number.isSafeInteger(raw.adminPort) || raw.adminPort < 1 || raw.adminPort > 65535)) {
-      throw httpError(400, '管理台端口必须在 1-65535 之间');
-    }
-    const effectiveRouterPort = raw.port ?? 8787;
-    if (raw.adminPort !== undefined && effectiveRouterPort === raw.adminPort) {
-      throw httpError(400, '管理台端口不能与路由端口相同');
-    }
-    const { resolved, compiled, summary } = validateConfig(raw);
+    let validated;
+    try { validated = await validateStartupConfig(raw, this.configPath, this.startupOptions); }
+    catch (error) { throw httpError(400, friendlyError(error).message); }
+    const { resolved, compiled, summary } = validated;
     const backup = await createBackup(this.configPath, this.backupDir, { label }).catch(error => {
       throw httpError(500, '无法创建配置备份，已取消写入');
     });
@@ -516,7 +605,6 @@ export class ConfigStore {
           removed.push({ group: group.id, keyId });
         }
         // Keep empty groups editable, but unable to accept traffic.
-        if (!(group.apiKeys?.length || group.virtualApiKeys?.length)) group.enabled = false;
       }
       const saved = await this.apply(raw, before, 'key.expire');
       let nextExpiry = Infinity;
@@ -555,6 +643,7 @@ export class ConfigStore {
         };
         for (const group of raw.groups) {
           for (const value of [...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []), group.upstreamApiKey]) track(value);
+          for (const upstream of group.upstreams ?? []) for (const value of upstream.apiKeys ?? []) track(value);
           for (const route of Object.values(group.routes ?? {})) track(route.upstreamApiKey);
           for (const model of group.models) for (const route of Object.values(model.routes ?? {})) track(route.upstreamApiKey);
         }
