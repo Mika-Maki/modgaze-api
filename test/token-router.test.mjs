@@ -16,7 +16,7 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
-async function fixture(t, { limits = {}, tokenUsageStore, onTokenUsageError } = {}) {
+async function fixture(t, { limits = {}, billingLimits = {}, pricing, tokenUsageStore, onTokenUsageError } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'modgaze-token-router-'));
   let upstreamHandler = (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 6 } } })); };
   const servers = [], stores = [];
@@ -35,11 +35,11 @@ async function fixture(t, { limits = {}, tokenUsageStore, onTokenUsageError } = 
   const createStore = () => { const store = createTokenUsageStore({ directory: join(directory, 'tokens') }); stores.push(store); return store; };
   const store = tokenUsageStore ?? createStore();
   const config = { audit: { enabled: false }, groups: [{ id: 'tokens', virtualApiKeys: [CLIENT], apiKeys: [DIRECT], upstreamApiKey: 'synthetic-token-upstream',
-    routes: Object.fromEntries(['chat', 'responses', 'messages'].map(protocol => [protocol, { baseURL: upstream }])), models: [{ id: 'm' }],
-    virtualKeyMeta: { [hash(CLIENT).slice(0, 16)]: { tokenLimits: limits } } }] };
+    routes: Object.fromEntries(['chat', 'responses', 'messages'].map(protocol => [protocol, { baseURL: upstream }])), models: [{ id: 'm', ...(pricing ? { pricing } : {}) }],
+    virtualKeyMeta: { [hash(CLIENT).slice(0, 16)]: { tokenLimits: limits, billingLimits } } }] };
   let router = createRouter(config, { tokenUsageStore: store, onTokenUsageError });
   let base = await listen(router);
-  return { directory, store, config, upstreamRequests, createStore,
+  return { directory, store, config, upstreamRequests, createStore, get base() { return base; },
     handler(value) { upstreamHandler = value; },
     async restart() { router.closeAllConnections(); await new Promise(done => router.close(done)); await store.close(); router = createRouter(config, { tokenUsageStore: createStore() }); base = await listen(router); },
     reload() { router.reload(config); },
@@ -197,4 +197,165 @@ test('actual server drains on SIGTERM and enforces persisted quota after process
   assert.equal(await request(await start()), 200);
   child.kill('SIGTERM'); const [code] = await once(child, 'exit'); assert.equal(code, 0);
   assert.equal(await request(await start()), 429);
+});
+
+const chatStream = { model: 'm', stream: true };
+const chatUsage = 'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n';
+const doneFrame = 'data: [DONE]\n\n';
+const chatPath = '/v1/chat/completions';
+const successStream = (req, res) => {
+  res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(chatUsage + doneFrame);
+};
+
+test('limited Chat streams request usage for omitted, false and true options and settle once', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 36 } });
+  f.handler((req, res) => {
+    const enabled = JSON.parse(f.upstreamRequests.at(-1).body).stream_options?.include_usage === true;
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end((enabled ? chatUsage : '') + doneFrame);
+  });
+  for (const options of [undefined, { include_usage: false, other: [1] }, { include_usage: true, extra: true }]) {
+    const input = options ? { ...chatStream, stream_options: options } : chatStream;
+    const response = await f.request(chatPath, input);
+    assert.equal(response.status, 200); assert.equal(response.text, chatUsage + doneFrame);
+    assert.deepEqual(JSON.parse(f.upstreamRequests.at(-1).body).stream_options, { ...options, include_usage: true });
+  }
+  assert.equal((await f.store.snapshot()).total.totalTokens, 36);
+  assert.deepEqual(await f.store.listPendingChatStreams(), []);
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'token_quota_exceeded');
+  assert.equal(f.upstreamRequests.length, 3);
+});
+
+test('missing terminal Chat usage persists across restart and reconciliation restores the original balance', async t => {
+  const pricing = { currency: 'USD', inputPerMillion: 1, outputPerMillion: 2 };
+  const f = await fixture(t, { billingLimits: { USD: 1 }, pricing });
+  f.handler((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end('data: {"choices":[]}\n\n' + doneFrame); });
+  assert.equal((await f.request(chatPath, chatStream)).status, 200);
+  const [pending] = await f.store.listPendingChatStreams();
+  assert.equal(pending.state, 'missing_usage');
+  assert.deepEqual(JSON.parse(f.upstreamRequests[0].body).stream_options, { include_usage: true });
+  await f.restart();
+  assert.equal(JSON.parse((await f.request('/v1/responses')).text).error.type, 'chat_settlement_pending');
+  assert.equal((await f.request(chatPath, chatStream, DIRECT)).status, 200);
+  assert.equal(JSON.parse(f.upstreamRequests[1].body).stream_options, undefined);
+  const reopened = f.createStore();
+  assert.equal((await reopened.snapshot()).total.requests, 0);
+  const command = [resolve('scripts/reconcile-chat-usage.mjs'), '--directory', join(f.directory, 'tokens')];
+  const list = await runCommand([...command, 'list']);
+  assert.deepEqual(JSON.parse(list), [pending]);
+  await runCommand([...command, 'settle', pending.requestId, '20', '5']);
+  await assert.rejects(runCommand([...command, 'settle', pending.requestId, '20', '5']), /No pending Chat stream/);
+  const snapshot = await reopened.snapshot({ keyId: hash(CLIENT) });
+  assert.equal(snapshot.total.totalTokens, 25); assert.equal(snapshot.total.requests, 1);
+  assert.equal(snapshot.billing.total.USD, 0.00003);
+  f.handler(successStream);
+  assert.equal((await f.request(chatPath, chatStream)).status, 200);
+});
+
+function runCommand(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; }); child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject); child.on('close', code => code === 0 ? resolve(stdout) : reject(new Error(stderr)));
+  });
+}
+
+test('client-disconnected Chat streams block subsequent generations and survive reopening', { timeout: 10000 }, async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  const closed = deferred();
+  f.handler((req, res) => {
+    res.on('close', closed.resolve); res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"x"}}]}\n\n');
+  });
+  const controller = new AbortController();
+  const response = await fetch(f.base + chatPath, { method: 'POST', signal: controller.signal,
+    headers: { authorization: 'Bearer ' + CLIENT, 'content-type': 'application/json' }, body: JSON.stringify(chatStream) });
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'chat_settlement_pending');
+  controller.abort();
+  await closed.promise;
+  assert.equal((await f.store.listPendingChatStreams())[0].state, 'interrupted');
+  await f.restart();
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'chat_settlement_pending');
+  assert.equal(f.upstreamRequests.length, 1);
+});
+
+test('partial Chat usage, missing completion marker and further deltas require reconciliation', async t => {
+  for (const wire of [
+    'data: {"usage":{"prompt_tokens":10}}\n\n' + doneFrame,
+    chatUsage,
+    chatUsage + 'data: {"choices":[{"delta":{"content":"later"}}]}\n\n' + doneFrame,
+    chatUsage + doneFrame + 'data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n',
+  ]) {
+    const f = await fixture(t, { limits: { totalTokens: 100 } });
+    f.handler((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(wire); });
+    assert.equal((await f.request(chatPath, chatStream)).text, wire);
+    assert.equal((await f.store.listPendingChatStreams())[0].state, 'missing_usage');
+    assert.equal((await f.store.snapshot()).total.requests, 0);
+  }
+});
+
+test('limited streams with cached-token quotas require the provider cache observation', async t => {
+  const f = await fixture(t, { limits: { cachedTokens: 5 } });
+  f.handler(successStream);
+  assert.equal((await f.request(chatPath, chatStream)).status, 200);
+  const [pending] = await f.store.listPendingChatStreams();
+  assert.equal(pending.state, 'missing_usage'); assert.equal(pending.requireCached, true);
+  const usage = { inputTokens: 10, outputTokens: 2, cachedTokens: 5 };
+  await f.store.finishChatStream({ requestId: pending.requestId, outcome: 'completed', usage });
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'token_quota_exceeded');
+});
+
+test('a provider Chat 4xx rejection releases admission without a debit', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  f.handler((req, res) => { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":{"message":"invalid"}}'); });
+  assert.equal((await f.request(chatPath, chatStream)).status, 400);
+  assert.deepEqual(await f.store.listPendingChatStreams(), []);
+  f.handler(successStream);
+  assert.equal((await f.request(chatPath, chatStream)).status, 200);
+  assert.equal((await f.store.snapshot()).total.requests, 1);
+});
+
+test('Chat admission commits before dispatch and survives an abruptly killed process', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  const pendingId = 'c65f2e7e-09f5-4def-b866-8407926dc44c';
+  const moduleUrl = new URL('../src/token-usage.mjs', import.meta.url).href;
+  const program = `import {createTokenUsageStore} from ${JSON.stringify(moduleUrl)};
+    const store = createTokenUsageStore({directory:process.argv[1]});
+    await store.check(process.argv[2],{totalTokens:100},{},undefined,{requestId:process.argv[3]});
+    process.kill(process.pid,'SIGKILL');`;
+  const child = spawn(process.execPath, ['--input-type=module','-e',program,join(f.directory,'tokens'),hash(CLIENT),pendingId]);
+  const [,signal] = await once(child, 'close'); assert.equal(signal, 'SIGKILL');
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'chat_settlement_pending');
+  assert.equal((await f.store.listPendingChatStreams())[0].state, 'in_flight');
+  assert.equal(f.upstreamRequests.length, 0);
+});
+
+test('limited Chat rejects ambiguous stream selectors before permissive providers can coerce them', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  for (const stream of ['true', 1]) assert.equal((await f.request(chatPath, { model: 'm', stream })).status, 400);
+  assert.equal(f.upstreamRequests.length, 0);
+});
+
+test('limited Chat streams can settle a complete JSON response and isolate uncertain upstream failures', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  assert.equal((await f.request(chatPath, chatStream)).status, 200);
+  assert.equal((await f.store.snapshot()).total.totalTokens, 14);
+  f.handler((req, res) => { res.writeHead(503, { 'content-type': 'application/json' }); res.end('{"error":"unavailable"}'); });
+  assert.equal((await f.request(chatPath, chatStream)).status, 503);
+  assert.equal((await f.store.listPendingChatStreams())[0].state, 'interrupted');
+  assert.equal(JSON.parse((await f.request()).text).error.type, 'chat_settlement_pending');
+});
+
+test('limited Chat observes terminal usage in a compressed fragmented stream', async t => {
+  const f = await fixture(t, { limits: { totalTokens: 100 } });
+  const wire = (chatUsage + doneFrame).replaceAll('\n', '\r\n');
+  f.handler(async (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
+    for (const byte of gzipSync(wire)) { res.write(Buffer.from([byte])); await nextTurn(); }
+    res.end();
+  });
+  assert.equal((await f.request(chatPath, chatStream)).text, wire);
+  assert.deepEqual(await f.store.listPendingChatStreams(), []);
+  assert.equal((await f.store.snapshot()).total.totalTokens, 12);
 });

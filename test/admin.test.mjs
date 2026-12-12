@@ -392,7 +392,7 @@ test('raw config export requires password step-up and backup downloads are redac
   const proxiedPassword = await f.request('/api/auth/password', { method: 'POST', body: { currentPassword: 'admin-test-password-123', newPassword: 'another-password-123' }, headers: { 'x-forwarded-for': '203.0.113.9' } });
   assert.equal(proxiedPassword.status, 403, 'password change must be local-only');
   const proxiedState = await f.request('/api/state', { headers: { 'x-forwarded-for': '203.0.113.9' } });
-  assert.equal(proxiedState.status, 200, 'authenticated management stays available through a tunnel');
+  assert.equal(proxiedState.status, 403, 'a plaintext proxy needs a configured HTTPS public origin');
   const download = await fetch(f.base + '/api/backups/' + encodeURIComponent(created.json.name) + '/download', { headers: { cookie: f.session.cookie } });
   assert.equal(download.status, 200);
   assert.match(download.headers.get('content-disposition') || '', /redacted\.json/);

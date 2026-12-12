@@ -34,7 +34,7 @@ function contentBlocks(content, protocol) {
       if (block.source.type === 'file') denied();
       if (block.source.type === 'content' && Array.isArray(block.source.content)) for (const child of block.source.content) pending.push(child);
     }
-    if (protocol === 'responses' && block.type === 'item_reference') {
+    if (protocol === 'responses' && (block.type === 'item_reference' || (!block.type && present(block.id)))) {
       throw Object.assign(new Error('Untracked item references are not supported'), { status: 400, type: 'invalid_request_error' });
     }
     if (block.type === 'container_upload' || (block.type === 'file' && present(block.id))) denied();
@@ -80,6 +80,12 @@ export function validateResourceReferences(parsed, protocol) {
     // Function/custom tools and their schemas are user data, not built-in
     // provider capabilities. Only inspect the built-in resource-bearing tools.
     if (tool.type === 'file_search') rejectFields(tool);
+    if (protocol === 'responses' && tool.type === 'shell' && object(tool.environment)) {
+      const env = tool.environment;
+      if (env.type === 'container_reference') denied();
+      rejectFields(env);
+      if (Array.isArray(env.skills) && env.skills.some(skill => skill?.type === 'skill_reference' || present(skill?.skill_id))) denied();
+    }
     if (tool.type === 'code_interpreter') {
       rejectFields(tool);
       // Omitted container is ambiguous across provider implementations.

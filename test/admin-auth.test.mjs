@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, stat, chmod } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, chmod, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AdminAuth } from '../src/admin-auth.mjs';
@@ -39,4 +41,28 @@ test('admin password policy and file mode are enforced', async () => {
   await auth.setPassword('valid-password-123');
   await chmod(path, 0o644);
   await assert.rejects(() => auth.status(), /0600/);
+});
+
+test('password mutations bound cross-process lock waits and recover after the lock holder exits', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mr-auth-locked-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'password.json');
+  const auth = new AdminAuth(path);
+  const prior = await auth.setPassword('synthetic-lock-password');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { AdminAuth } from './src/admin-auth.mjs';
+    await new AdminAuth(process.argv[1]).withWriteLock(async () => {
+      process.send('locked');
+      setInterval(() => {}, 60000);
+      await new Promise(() => {});
+    });
+  `, path], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const exited = once(child, 'exit');
+  try {
+    assert.deepEqual((await once(child, 'message'))[0], 'locked');
+    await assert.rejects(() => auth.remove(), { code: 'EBUSY' });
+    assert.equal((await auth.status()).fingerprint, prior.fingerprint);
+  } finally { child.kill('SIGKILL'); await exited; }
+  await auth.setPassword('synthetic-after-exit', { expectedFingerprint: prior.fingerprint });
+  assert.equal(await auth.verify('synthetic-after-exit'), true);
 });

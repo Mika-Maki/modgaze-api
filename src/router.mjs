@@ -7,7 +7,8 @@ import { applyReasoningPreset, hasReasoningPreset, reasoningMetadata } from './r
 import https from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline, Transform, Writable } from 'node:stream';
-import { normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } from './rate-limit.mjs';
+import { adminClient, trustedProxyAddresses } from './admin-client.mjs';
+import { normalizeIngressLimits, normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } from './rate-limit.mjs';
 import { createResponseScope, createResponseObserver } from './response-scope.mjs';
 import { createGunzip, createBrotliDecompress, createUnzip } from 'node:zlib';
 import { secretRedactor, createReplacementStream } from './secrets.mjs';
@@ -16,6 +17,7 @@ import { structuredErrorAlias } from './error-alias.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
 import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
 import { normalizeBillingLimits } from './billing.mjs';
+import { isUsageLimited, forceChatStreamUsage } from './usage-policy.mjs';
 import { availableRoutes, isMergedGroup, poolEntries, validateMergedGroup, validateModelPool } from './merged-group.mjs';
 import { createMergedAffinity } from './merged-affinity.mjs';
 import { validateResourceReferences, rejectResourceQuery } from './resource-policy.mjs';
@@ -53,11 +55,14 @@ export function compileConfig(input) {
   if (typeof config.host !== 'string' || !Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error('Invalid listen address');
   config.maxBodyBytes = positive(config.maxBodyBytes, 64 * 1024 * 1024, 'maxBodyBytes');
   config.maxResponseBytes = positive(config.maxResponseBytes, 256 * 1024 * 1024, 'maxResponseBytes');
+  config.ingressLimits = normalizeIngressLimits(config.ingressLimits);
+  const ingressPeers = trustedProxyAddresses(config.ingressTrustedProxy);
   config.rateLimits = normalizeRateLimits(config.rateLimits);
   config.audit = normalizeAuditConfig(config.audit);
   config.requestTimeoutMs = positive(config.requestTimeoutMs, 600000, 'requestTimeoutMs');
   config.upstreamTimeoutMs = positive(config.upstreamTimeoutMs, 120000, 'upstreamTimeoutMs');
   const keys = new Map();
+  const configuredKeyHashes = new Set();
   const secrets = new Set();
   const ids = new Set();
   const ledgerIds = new Set();
@@ -75,7 +80,8 @@ export function compileConfig(input) {
     for (const key of [...group.apiKeys, ...group.virtualApiKeys]) {
       if (typeof key !== 'string' || !key || /[\s]/.test(key)) throw new Error('Invalid API key');
       const hash = digest(key);
-      if (keys.has(hash)) throw new Error('Duplicate API key across groups; merge routes first');
+      if (configuredKeyHashes.has(hash)) throw new Error('Duplicate API key across groups; merge routes first');
+      configuredKeyHashes.add(hash);
       // Disabled groups stay in the file (and in redaction) but cannot authenticate.
       if (group.enabled !== false) keys.set(hash, group);
       secrets.add(key);
@@ -136,7 +142,7 @@ export function compileConfig(input) {
     const upstreamKeys = [g.upstreamApiKey, ...(g.upstreams ?? []).flatMap(u => u.apiKeys), ...Object.values(g.routes ?? {}).map(r => r.upstreamApiKey), ...g.models.flatMap(m => Object.values(m.routes ?? {}).map(r => r.upstreamApiKey))].filter(Boolean);
     if (upstreamKeys.some(k => virtualKeys.has(k))) throw new Error('Upstream credential must not be a virtual API key');
   }
-  return { config, keys, secrets: [...secrets] };
+  return { config, keys, ingressPeers, secrets: [...secrets] };
 }
 
 // API-prefix normalization: /v1 stays /v1; /anthropic becomes /anthropic/v1.
@@ -315,38 +321,44 @@ function remainingTime(deadline) {
   return ms;
 }
 
-async function checkTokenQuota(store, usageId, limits, deadline, res, billingLimits, currency) {
+async function checkTokenQuota(store, usageId, limits, deadline, res, billingLimits, currency, admission, onAdmitted) {
   const ms = remainingTime(deadline);
   let timer, onClose;
+  let waiting = true;
   try {
     const stopped = new Promise((resolve, reject) => {
       onClose = resolve;
       res.once('close', onClose);
       timer = setTimeout(() => reject(deadlineError()), ms);
     });
-    await Promise.race([store.check(usageId, limits, billingLimits, currency), stopped]);
+    const checked = admission
+      ? Promise.resolve(store.check(usageId, limits, billingLimits, currency, admission)).then(() => onAdmitted(waiting))
+      : store.check(usageId, limits, billingLimits, currency);
+    await Promise.race([checked, stopped]);
   } finally {
+    waiting = false;
     clearTimeout(timer);
     res.off('close', onClose);
   }
 }
 
-function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, replay, replayScope, replayAffinity, onFailure, onAccepted }) {
+function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, onTerminalChatUsage, meteredRequestId, onDispatch, onStatus, replay, replayScope, replayAffinity, onFailure, onAccepted }) {
   return new Promise(resolve => {
     const headers = { 'accept-encoding': 'identity' };
     const connectionHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
     for (const [name, value] of Object.entries(req.headers)) {
       if (HOP.has(name) || connectionHeaders.has(name) || value === undefined) continue;
-      if (['content-type', 'accept', 'anthropic-version', 'anthropic-beta', 'openai-beta', 'idempotency-key', 'x-request-id'].includes(name) || name.startsWith('x-stainless-')) headers[name] = Array.isArray(value) ? value.map(v => redact.text(v)) : redact.text(value);
+      if (['accept', 'anthropic-version', 'anthropic-beta', 'openai-beta', 'idempotency-key', 'x-request-id'].includes(name) || name.startsWith('x-stainless-')) headers[name] = Array.isArray(value) ? value.map(v => redact.text(v)) : redact.text(value);
     }
     if (headers['idempotency-key'] !== undefined) headers['idempotency-key'] = digest(JSON.stringify([owner, headers['idempotency-key']]));
+    if (meteredRequestId) headers['x-request-id'] = meteredRequestId;
     for (const name of ['project', 'organization']) if (route[name] !== undefined) headers['openai-' + name] = route[name];
     const upstreamKey = route.upstreamApiKey ?? group.upstreamApiKey ?? key;
     const auth = route.auth ?? (protocol === 'messages' ? 'x-api-key' : protocol === 'google' ? 'x-goog-api-key' : 'bearer');
     if (auth !== 'bearer') headers[auth] = upstreamKey;
     else headers.authorization = 'Bearer ' + upstreamKey;
     if (protocol === 'messages') headers['anthropic-version'] ??= '2023-06-01';
-    if (body !== undefined) { headers['content-type'] ??= 'application/json'; headers['content-length'] = body.length; }
+    if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = body.length; }
     let finished = false;
     let incoming;
     let timer;
@@ -356,9 +368,15 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
     // Set the initial socket timeout too: request.setTimeout() only applies
     // after connect, leaving slow DNS under the global Agent's 5s default.
     const outgoing = (target.protocol === 'https:' ? https : http).request(target, { method: req.method, headers, timeout: idleTimeoutMs });
+    // Node has validated the target and headers. No bytes have been written.
+    try { onDispatch(); } catch (error) {
+      outgoing.on('error', () => {});
+      outgoing.destroy();
+      throw error;
+    }
     const finish = result => { if (finished) return; finished = true; clearTimeout(timer); res.off('close', disconnected); resolve(result); };
     let failureReported = false;
-    const reportFailure = http => { if (failureReported) return false; failureReported = true; return onFailure?.({http}) === true; };
+    const reportFailure = http => { if (failureReported) return false; failureReported = true; return onFailure?.({http, status:incoming?.statusCode}) === true; };
     const disconnected = () => { outgoing.destroy(); incoming?.destroy(); finish(); };
     const failed = error => { if (finished) return;
       if (reportFailure(false) && !res.headersSent && !res.destroyed && !req.aborted && Date.now() < deadline) {
@@ -372,6 +390,7 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
     timer = setTimeout(() => failed(deadlineError()), Math.max(1, deadline - Date.now()));
     outgoing.on('response', upstream => {
       incoming = upstream;
+      onStatus(upstream.statusCode);
       upstream.once('aborted', () => { if (!finished) markError(fail(502, 'Upstream response interrupted', 'api_error')); });
       if (finished) { upstream.destroy(); return; }
       // Never follow redirects or expose their internal Location target.
@@ -413,12 +432,14 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
       if (compat) responseHeaders['content-type'] = contentType;
       const provenance = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(media, observeId)] : [];
       const replayObserver = replayScope && upstream.statusCode >= 200 && upstream.statusCode < 300 ? replay.observe(replayScope, protocol, media, {affinityScope:replayAffinity}) : null;
+      const observeMeteredChat = onTerminalChatUsage && upstream.statusCode >= 200 && upstream.statusCode < 300;
+      if (observeMeteredChat) provenance.push(createAuditObserver(media, observeUsage, { tokenUsage:true, protocol, onTerminalChatUsage }));
       const observers = [];
       if (isMergedGroup(group) && upstream.statusCode >= 200 && upstream.statusCode < 300) observers.push(createAuditObserver(contentType, undefined, {onProtocolError: () => {
         reportFailure(false);
         markError(fail(502, 'Upstream protocol error', 'api_error'));
       }}));
-      if (observeUsage) observers.push(createAuditObserver(contentType, observeUsage, { tokenUsage: true, protocol,
+      if (observeUsage && !observeMeteredChat) observers.push(createAuditObserver(contentType, observeUsage, { tokenUsage: true, protocol,
         onResponseState: upstream.statusCode >= 200 && upstream.statusCode < 300 ? observeResponseState : undefined }));
       const privacy = responsePrivacyStream(contentType, config.maxResponseBytes, instructionsEcho, {
         preserveProtocolPayloads: ['responses','messages'].includes(protocol) && upstream.statusCode >= 200 && upstream.statusCode < 300,
@@ -461,10 +482,10 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
 }
 
 function compileState(input, previous) {
-  const { config, keys, secrets } = compileConfig(input);
+  const { config, keys, secrets, ingressPeers } = compileConfig(input);
   const secretSet = new Set(secrets);
   const unchanged = previous && previous.secretSet.size === secretSet.size && secrets.every(value => previous.secretSet.has(value));
-  return { config, keys, secrets, secretSet, redact: unchanged ? previous.redact : secretRedactor(secrets) };
+  return { config, keys, ingressPeers, secrets, secretSet, redact: unchanged ? previous.redact : secretRedactor(secrets) };
 }
 
 function applyTimeouts(server, config) {
@@ -497,6 +518,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
   const requestAudit = createRequestAudit();
   requestAudit.configure(state.config.audit);
   // Keep admission/RPM and ownership state across reload; never infer old owners.
+  const ingressLimiter = createRequestLimiter();
   const limiter = createRequestLimiter();
   let scopeDown = false;
   function scopeCall(method, ...args) {
@@ -530,8 +552,23 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     let responseUsageKey;
     let observedResponseState;
     let persistUsage = true;
+    let meteredChat = false, chatAdmitted = false, terminalChatUsage;
+    let dispatched = false, upstreamStatus;
+    let affinityRequested = false;
+    let requestBytes = 0, restoredBytes = 0, upstreamBytes = 0, logBodyBudget = false;
+    function settleChat(outcome) {
+      try {
+        Promise.resolve(tokenUsageStore.finishChatStream({requestId, outcome, usage:terminalChatUsage})).then(result => {
+          const usageStatus = {completed:'reported', missing_usage:'missing', interrupted:'interrupted'}[result?.state ?? outcome];
+          if (usageStatus) {
+            try { logger({event:'chat_usage', request_id:requestId, key:usageKeyId.slice(0,16), usage_status:usageStatus}); } catch {}
+          }
+        }).catch(usageFailed);
+      } catch { usageFailed(); }
+    }
     const auditFields = {};
     if (config.audit.enabled && config.audit.fields.requestIp) auditFields.requestIp = resolveAuditIp(req, config.audit);
+    let releaseIngress;
     let release;
     let terminal = false;
     let terminalError;
@@ -542,12 +579,17 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     const finalize = () => {
       if (terminal) return;
       terminal = true;
+      releaseIngress?.();
       release?.();
       const aborted = !res.writableFinished && !terminalError;
       const status = aborted ? 499 : terminalError?.status ?? res.statusCode;
       const outcome = aborted ? 'aborted' : terminalError?.type ?? (status >= 400 ? 'error' : 'success');
       const duration = Date.now() - started;
-      if (tokenUsageStore && usageKeyId && observedUsage && persistUsage) {
+      if (chatAdmitted) {
+        if (!dispatched || (upstreamStatus >= 400 && upstreamStatus < 500)) settleChat('rejected');
+        else if (!res.writableFinished || terminalError || !(upstreamStatus >= 200 && upstreamStatus < 300)) settleChat('interrupted');
+        else settleChat(terminalChatUsage ? 'completed' : 'missing_usage');
+      } else if (!meteredChat && tokenUsageStore && usageKeyId && observedUsage && persistUsage) {
         const usage = Object.fromEntries(['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens']
           .filter(field => Object.hasOwn(observedUsage, field)).map(field => [field, observedUsage[field]]));
         if (Object.keys(usage).length) {
@@ -559,7 +601,10 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         try { Promise.resolve(tokenUsageStore.completeResponse({ responseKey: responseUsageKey, ...observedResponseState })).catch(usageFailed); }
         catch { usageFailed(); }
       }
-      try { logger({ event: 'request', request_id: requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, duration_ms: duration }); } catch {}
+      try { logger({ event: 'request', request_id: requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, duration_ms: duration,
+        ...(logBodyBudget ? { request_bytes:requestBytes, restored_bytes:restoredBytes, upstream_bytes:upstreamBytes, request_expansion_limit:config.maxBodyBytes } : {}),
+        ...(affinityRequested ? { affinity_entries:mergedAffinity.size, affinity_rejected_before_send:Number(!dispatched), affinity_capacity_rejections:mergedAffinity.capacityRejections } : {}),
+      }); } catch {}
       try { onRequest?.({ requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, durationMs: duration, group: groupId, model: modelId, auth: authKind }); } catch {}
       if (config.audit.enabled) {
         if (config.audit.fields.model) auditFields.model = modelId == null ? null : redact.text(modelId);
@@ -573,6 +618,17 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     let anthropic = false;
     try {
       const deadline = started + config.requestTimeoutMs;
+      const health = req.method === 'GET' && req.url.split('?')[0] === '/healthz';
+      if (!health) {
+        const { maxConcurrent, rpm, perIpMaxConcurrent, perIpRpm } = config.ingressLimits;
+        const rules = [];
+        if (maxConcurrent || rpm) rules.push({ id: 'global', maxConcurrent, rpm });
+        if (perIpMaxConcurrent || perIpRpm) {
+          const { ip } = adminClient(req, true, snapshot.ingressPeers);
+          rules.push({ id: 'ip:' + ip, maxConcurrent: perIpMaxConcurrent, rpm: perIpRpm });
+        }
+        if (rules.length) releaseIngress = ingressLimiter.acquire(rules);
+      }
       const url = new URL(req.url, 'http://localhost');
       anthropic = req.url.startsWith('/v1beta/') ? 'google' : url.pathname.startsWith('/v1/messages') ? 'anthropic' : null;
       // Never route a normalized dot-segment, escaped separator or authority-form target.
@@ -586,6 +642,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       usageKeyId = usageId;
       if (config.audit.enabled && config.audit.fields.key) auditFields.key = keyHash.slice(0, 16);
       const owner = digest(JSON.stringify([group.id, keyHash]));
+      affinityRequested = isMergedGroup(group) && req.headers['idempotency-key'] !== undefined;
       const limits = config.rateLimits.api;
       release = limiter.acquire([
         { id: 'api', maxConcurrent: limits.maxConcurrent, rpm: limits.rpm },
@@ -620,6 +677,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       let parsed;
       if (req.method === 'POST') {
         body = await readBody(req, config.maxBodyBytes, Math.max(1, deadline - Date.now()));
+        requestBytes = body.length;
         if (body.length || endpoint.needsModel) {
           try { parsed = JSON.parse(body.toString('utf8')); } catch { throw fail(400, 'Invalid JSON request body'); }
           if (!object(parsed)) throw fail(400, 'Request body must be an object');
@@ -662,12 +720,14 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       } else route = selectRoute(model, group, protocol, null, key);
       if (!route) throw fail(400, 'Protocol is not configured for this model and API key');
       if (toolScope && reasoningRouteScope(owner, model, protocol, route, group, key) !== toolScope) throw fail(409, 'Tool continuation conflicts with the previous response route');
-      if (isMergedGroup(group) && req.headers['idempotency-key'] !== undefined) {
-        route = mergedAffinity.select({ owner, scope: protocol, idempotencyKey: req.headers['idempotency-key'],
+      let affinitySelection;
+      if (affinityRequested) {
+        affinitySelection = mergedAffinity.prepare({ owner, scope: protocol, idempotencyKey: req.headers['idempotency-key'],
           routes: availableRoutes(model, group, protocol), fingerprint: candidate => routeFingerprint(candidate, group, key),
           defaultFingerprint: routeFingerprint(route, group, key),
           preferredFingerprint: toolScope || !endpoint.needsModel || (protocol === 'responses' && typeof parsed?.previous_response_id === 'string')
             ? routeFingerprint(route, group, key) : undefined });
+        route = affinitySelection.route;
       }
       let fingerprint = routeFingerprint(route, group, key);
       let replayScope = replayRequest && needsReasoningReplay(model, route)
@@ -678,6 +738,9 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         if (typeof tokenUsageStore?.bindResponse === 'function') responseUsageKey = digest(JSON.stringify([owner, resourceId, fingerprint]));
         else persistUsage = false;
       }
+      requestPricing = endpoint.needsModel && !url.pathname.endsWith('/count_tokens') ? model?.pricing : null;
+      const currency = requestPricing?.currency;
+      const limited = endpoint.needsModel && isUsageLimited(tokenLimits, billingLimits, currency);
       if (parsed) {
         validateReferences(parsed, protocol, endpoint.needsModel, previousId => {
           const binding = scopeCall('require', owner, previousId);
@@ -686,27 +749,51 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
           if (!previousRoute || routeFingerprint(previousRoute, group, key) !== binding.fingerprint || binding.fingerprint !== fingerprint) throw fail(404, 'Response not available for this API key and route', 'not_found_error');
         });
         if (!endpoint.needsModel && Object.keys(parsed).length) throw fail(400, 'Response cancel does not accept request parameters');
-        // Canonicalize validated JSON, including unchanged requests: duplicate
-        // model/token/reference keys must not be interpreted differently upstream.
+        // Canonicalize validated JSON so upstreams parse the same values.
         if (endpoint.needsModel && protocol === 'responses' && model.systemPrompt) instructionsEcho = callerInstructions(parsed.instructions);
-        const replayed = replayScope ? replay.restore(replayScope, protocol, parsed) : parsed;
-        const upstreamBody = endpoint.needsModel ? withModelSystemPrompt(replayed, model.systemPrompt, protocol, url.pathname) : replayed;
-        body = Buffer.from(JSON.stringify(upstreamBody));
+        if (limited && url.pathname === '/v1/chat/completions') {
+          parsed = forceChatStreamUsage(parsed);
+          meteredChat = parsed.stream === true;
+        }
+        const upstreamBody = endpoint.needsModel ? withModelSystemPrompt(parsed, model.systemPrompt, protocol, url.pathname) : parsed;
+        function checkSize(bytes) {
+          if (bytes > config.maxBodyBytes) {
+            logBodyBudget = true;
+            throw fail(413, 'Expanded upstream request body exceeds configured limit', 'request_expansion_limit');
+          }
+        }
+        let wire = JSON.stringify(upstreamBody);
+        const baseBytes = Buffer.byteLength(wire);
+        checkSize(baseBytes);
+        if (replayScope) {
+          logBodyBudget = true;
+          let changed = false;
+          const restored = replay.restore(replayScope, protocol, upstreamBody, added => {
+            checkSize(baseBytes + restoredBytes + added);
+            restoredBytes += added;
+            changed = true;
+          });
+          if (changed) {
+            wire = JSON.stringify(restored);
+            checkSize(Buffer.byteLength(wire));
+          }
+        }
+        body = Buffer.from(wire);
         if (config.audit.enabled && config.audit.fields.systemPrompt) {
           const prompt = extractSystemPrompt(parsed, protocol);
           auditFields.systemPrompt = prompt == null ? null : redact.text(prompt).slice(0, config.audit.maxPromptChars);
         }
       }
       if (res.destroyed || req.aborted) return;
-      // Snapshot the admitted tariff. Responses lifecycle reads settle against
-      // the durable creation binding, never against the current model price.
-      requestPricing = endpoint.needsModel && !url.pathname.endsWith('/count_tokens') ? model?.pricing : null;
-      const currency = requestPricing?.currency;
       // Retrieval/cancel does not admit another generation. Keep it available
       // after exhaustion so background work can be polled, settled or cancelled.
-      if (endpoint.needsModel && ((currency && billingLimits?.[currency] > 0) || (tokenLimits && Object.values(tokenLimits).some(value => value > 0)))) {
-        if (!tokenUsageStore || usageUnavailable) throw fail(503, 'Token usage accounting is unavailable', 'token_usage_unavailable');
-        await checkTokenQuota(tokenUsageStore, usageId, tokenLimits, deadline, res, billingLimits, currency);
+      if (limited) {
+        if (!tokenUsageStore || usageUnavailable || (meteredChat && typeof tokenUsageStore.finishChatStream !== 'function')) throw fail(503, 'Token usage accounting is unavailable', 'token_usage_unavailable');
+        const admission = meteredChat ? {requestId, group:groupId, groupUsageIdentity:ledgerIdentity, pricing:requestPricing} : undefined;
+        await checkTokenQuota(tokenUsageStore, usageId, tokenLimits, deadline, res, billingLimits, currency, admission, waiting => {
+          if (!waiting || terminal || res.destroyed || req.aborted) settleChat('rejected');
+          else chatAdmitted = true;
+        });
         if (res.destroyed || req.aborted) return;
       }
       let path = url.pathname, search = url.search;
@@ -728,18 +815,28 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       if (attempt) {
         const next = attempts[attempt];
         const nextFingerprint = routeFingerprint(next, group, key);
-        mergedAffinity.advance({owner, scope:protocol, idempotencyKey:req.headers['idempotency-key'], from:fingerprint, to:nextFingerprint});
         route = next; fingerprint = nextFingerprint;
         replayScope = replayRequest && needsReasoningReplay(model, route) ? reasoningRouteScope(owner, model, protocol, route, group, key) : null;
       }
       const result = await proxy(req, res, upstreamURL(route.baseURL, path, search), body, route, group, key, protocol, config, anthropic, deadline, redact, {
         owner, model, instructionsEcho, markError, replay, replayScope, replayAffinity,
-        onFailure: ({http}) => {
+        meteredRequestId:meteredChat ? requestId : undefined,
+        onTerminalChatUsage:meteredChat ? usage => { terminalChatUsage = usage; } : undefined,
+        onDispatch: () => {
+          if (attempt === 0) affinitySelection?.commit();
+          else if (affinitySelection) mergedAffinity.advance({owner, scope:protocol, idempotencyKey:req.headers['idempotency-key'], from:routeFingerprint(attempts[attempt-1],group,key), to:fingerprint});
+          dispatched = true;
+          upstreamBytes = body?.length ?? 0;
+          upstreamStatus = undefined;
+        },
+        onStatus: status => { upstreamStatus = status; },
+        onFailure: ({http,status}) => {
           if (!isMergedGroup(group)) return false;
           const cursorKey = rotationKey(model, group, protocol), current = poolCursors.get(cursorKey);
           const next = attempts[(attempt+1)%attempts.length];
           if (current === undefined || current === fingerprint) poolCursors.set(cursorKey, routeFingerprint(next, group, key));
-          return !resourcePinned && !res.headersSent && attempt+1 < attempts.length && (http || req.headers['idempotency-key'] === undefined);
+          const safeToRetry = meteredChat ? http && status >= 400 && status < 500 : http || req.headers['idempotency-key'] === undefined;
+          return !resourcePinned && !res.headersSent && attempt+1 < attempts.length && safeToRetry;
         },
         onAccepted: attempt && replayScope && originReplayScope && body ? () => replay.adopt(replayScope, protocol, JSON.parse(body), {affinityScope:replayAffinity, rebindFrom:originReplayScope}) : undefined,
         observeResponseState: state => { observedResponseState = state; },

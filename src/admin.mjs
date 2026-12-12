@@ -1,4 +1,7 @@
+import { adminClient, trustedProxyAddresses } from './admin-client.mjs';
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { createAdminSecurityLog } from './admin-security-log.mjs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
@@ -61,6 +64,7 @@ export async function createAdmin(options = {}) {
   const tokenUsageStore = options.tokenUsageStore ?? createTokenUsageStore({ directory: join(runDir, 'token-usage') });
   const auth = new AdminAuth(authPath);
   const limiter = createRequestLimiter();
+  const logoutLimiter = createRequestLimiter({ maxBuckets: 2, maxEvents: 90 });
   const rateLimitsRefreshMs = options.rateLimitsRefreshMs ?? 5000;
   if (!Number.isSafeInteger(rateLimitsRefreshMs) || rateLimitsRefreshMs < 1 || rateLimitsRefreshMs > 2147483647) throw new Error('Invalid rateLimitsRefreshMs');
   const store = options.store ?? new ConfigStore({ configPath, backupDir, reload });
@@ -120,13 +124,29 @@ export async function createAdmin(options = {}) {
     ++limitsGeneration;
     clearTimeout(limitsTimer);
   }
-  const peerFor = req => String(req.socket.remoteAddress ?? 'unknown').replace(/^::ffff:/i, '');
-  function acquireLogin(req) {
-    const limits = rateLimits.admin;
-    return limiter.acquire([
-      { id: 'admin:login', maxConcurrent: limits.loginMaxConcurrent, rpm: 0 },
-      { id: 'admin:login:peer:' + peerFor(req), maxConcurrent: 0, rpm: limits.loginRpm },
+  const trustedPeers = trustedProxyAddresses(options.trustedProxy);
+  const clientFor = req => adminClient(req, req[PUBLIC_ORIGIN_REQUEST], trustedPeers);
+  function peerFor(req) {
+    const { source, ip } = clientFor(req);
+    return source + ':' + ip;
+  }
+  // One password can occupy 6 KiB when every UTF-16 code unit is JSON escaped.
+  async function readAuthJson(req, fields, limit = 7 * 1024) {
+    // Charge attempts before parsing. Check current scrypt occupancy atomically
+    // with peer admission, then give back the slot while the body is arriving.
+    const release = limiter.acquire([passwordSlot(),
+      { id: 'admin:login:peer:' + peerFor(req), maxConcurrent: 0, rpm: rateLimits.admin.loginRpm },
     ]);
+    release();
+    const body = await readJson(req, limit);
+    if (Object.keys(body).some(key => !fields.includes(key))) throw httpError(400, '认证请求包含未知字段');
+    return body;
+  }
+  function passwordSlot() {
+    return { id: 'admin:login', maxConcurrent: rateLimits.admin.loginMaxConcurrent, rpm: 0 };
+  }
+  function acquirePasswordSlot() {
+    return limiter.acquire([passwordSlot()]);
   }
   const startedAt = Date.now();
   const audit = [];
@@ -218,10 +238,13 @@ export async function createAdmin(options = {}) {
 
   // Same-host tunnels connect from loopback and may rewrite Host. Any forwarded
   // identity header therefore disqualifies the request from "local console".
-  const PROXY_IDENTITY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forwarded', 'x-real-ip'];
+  function hasProxyHeaders(req) {
+    return Object.keys(req.headers).some(name => name.startsWith('x-forwarded-') ||
+      name.startsWith('cf-') || name === 'forwarded' || name === 'x-real-ip');
+  }
 
   function isLocalRequest(req) {
-    if (PROXY_IDENTITY_HEADERS.some(name => req.headers[name] !== undefined)) return false;
+    if (req[PUBLIC_ORIGIN_REQUEST] || hasProxyHeaders(req)) return false;
     const peer = String(req.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');
     if (peer !== '127.0.0.1' && peer !== '::1') return false;
     return isLoopbackHost(req.headers.host);
@@ -231,7 +254,7 @@ export async function createAdmin(options = {}) {
     if (!isLocalRequest(req)) throw httpError(403, '此操作仅允许在服务器本机执行');
   }
 
-  function assertTrustedRequest(req) {
+  function assertTrustedRequest(req, url) {
     const encrypted = Boolean(req.socket.encrypted);
     const port = encrypted ? req.socket.localPort : currentAdminPort();
     const host = String(req.headers.host ?? '').toLowerCase();
@@ -254,7 +277,24 @@ export async function createAdmin(options = {}) {
     const expectedOrigin = publicRequest ? publicOrigin.origin : (encrypted ? 'https://' : 'http://') + host;
     if (origin && String(origin) !== expectedOrigin) throw httpError(403, '非法的请求来源');
     if (req.headers['sec-fetch-site'] === 'cross-site') throw httpError(403, '拒绝跨站请求');
+    if (publicRequest && (!encrypted || req.headers['x-forwarded-proto'] !== undefined)) {
+      const scheme = req.headers['x-forwarded-proto'];
+      const redirectDocument = scheme === 'http' && (req.method === 'GET' || req.method === 'HEAD') &&
+        (url.pathname === '/' || url.pathname === '/index.html');
+      if (redirectDocument) return publicOrigin.origin + url.pathname + url.search;
+      if (scheme !== 'https') throw httpError(403, '公开管理台需要通过 HTTPS 代理访问');
+    } else if (!encrypted) {
+      // Source and destination are kernel-provided socket properties. The whole
+      // IPv4 loopback range can carry local HTTP, but console-only operations
+      // retain their narrower peer check in isLocalRequest().
+      const loopback = address => address === '::1' || address.startsWith('127.');
+      const localAddress = String(req.socket.localAddress ?? '').replace(/^::ffff:/i, '');
+      if (!loopback(peer) || !loopback(localAddress) || !isLoopbackHost(host) || hasProxyHeaders(req)) {
+        throw httpError(403, '远程管理台需要通过 HTTPS 访问');
+      }
+    }
     req[PUBLIC_ORIGIN_REQUEST] = publicRequest;
+    return null;
   }
 
   async function statePayload() {
@@ -298,6 +338,7 @@ export async function createAdmin(options = {}) {
       ['https', '路由 HTTPS 配置', false],
       ['adminHttps', '管理台 HTTPS 配置', false],
       ['adminAllowedHosts', '管理台 Host 白名单', []],
+      ['adminTrustedProxy', '管理台可信代理', null],
       ['adminPublicOrigin', '管理台代理来源', null],
     ]) {
       if (JSON.stringify(oldRaw[key] ?? fallback) !== JSON.stringify(nextRaw[key] ?? fallback)) fields.push(label);
@@ -327,22 +368,6 @@ export async function createAdmin(options = {}) {
     return config;
   }
 
-  function redactedConfig(raw) {
-    const copy = structuredClone(raw);
-    for (const group of copy.groups ?? []) {
-      const maskList = list => Array.isArray(list) ? list.map(entry => (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) ? entry : '__REDACTED__') : list;
-      if (group.virtualApiKeys) group.virtualApiKeys = maskList(group.virtualApiKeys);
-      if (group.apiKeys) group.apiKeys = maskList(group.apiKeys);
-      for (const upstream of group.upstreams ?? []) if (upstream.apiKeys) upstream.apiKeys = maskList(upstream.apiKeys);
-      if (typeof group.upstreamApiKey === 'string') group.upstreamApiKey = '__REDACTED__';
-      for (const route of Object.values(group.routes ?? {})) if (typeof route?.upstreamApiKey === 'string') route.upstreamApiKey = '__REDACTED__';
-      for (const model of group.models ?? []) {
-        for (const route of Object.values(model.routes ?? {})) if (typeof route?.upstreamApiKey === 'string') route.upstreamApiKey = '__REDACTED__';
-      }
-    }
-    return copy;
-  }
-
   const groupTest = createGroupTest({ store });
   const routerTest = createRouterTest({ routerPort });
   const groups = createGroupRoutes({ store, readJson, sendJson, auditEvent, groupPayload, groupTest });
@@ -359,7 +384,6 @@ export async function createAdmin(options = {}) {
         expiresAt: session?.record.expiresAt ?? null,
         error: current.error ?? null,
         minPasswordLength: ADMIN_PASSWORD_MIN_LENGTH,
-        passwordFile: fileToDisplay(projectRoot, authPath),
         resetCommand: 'npm run admin:password',
       });
       return true;
@@ -367,19 +391,20 @@ export async function createAdmin(options = {}) {
     if (path === '/api/auth/setup' && method === 'POST') {
       // A tunnel or local proxy makes the TCP peer look like loopback. Host and
       // forwarded-identity headers must also look like a real console request.
-      if (req[PUBLIC_ORIGIN_REQUEST] || !isLocalRequest(req)) throw httpError(403, '请先在服务器本机设置管理员密码');
+      if (!isLocalRequest(req)) throw httpError(403, '请先在服务器本机设置管理员密码');
       const current = await authState();
       if (current.configured) throw httpError(409, current.error ? '管理员密码文件无效，请本地重置后再试' : '管理员密码已经设置，请登录');
-      const body = await readJson(req);
+      const body = await readAuthJson(req, ['password']);
       try { assertPassword(body.password); } catch { throw httpError(400, '密码格式无效，至少需要 ' + ADMIN_PASSWORD_MIN_LENGTH + ' 个字符'); }
-      const releaseLogin = acquireLogin(req);
-      try { await auth.setPassword(body.password, { exclusive: true }); }
+      const releaseLogin = acquirePasswordSlot();
+      let saved;
+      try { saved = await auth.setPassword(body.password, { exclusive: true }); }
       catch (error) {
         if (error.code === 'EEXIST') throw httpError(409, '管理员密码已经设置，请刷新页面登录');
+        if (error.code === 'EBUSY') throw httpError(503, '密码文件正忙，请稍后重试');
         throw httpError(500, '无法保存管理员密码，请在本机检查密码文件');
       } finally { releaseLogin(); }
-      authFingerprint = undefined;
-      await authState();
+      if ((await authState()).fingerprint !== saved.fingerprint) throw httpError(409, '管理员密码已更新，请重新登录');
       const session = sessions.create(req);
       setSessionCookie(res, session.raw, session.maxAge);
       auditEvent('auth.setup', 'admin', true);
@@ -394,13 +419,13 @@ export async function createAdmin(options = {}) {
         error.code = 'setup_required';
         throw error;
       }
-      const body = await readJson(req);
-      // Reserve synchronously before verify() can begin asynchronous scrypt work.
-      const releaseLogin = acquireLogin(req);
+      const body = await readAuthJson(req, ['password']);
+      const releaseLogin = acquirePasswordSlot();
       let ok;
       try { ok = await auth.verify(body.password); }
       finally { releaseLogin(); }
-      if (!ok) {
+      // A password reset can complete while scrypt is still checking the old record.
+      if (!ok || (await authState()).fingerprint !== current.fingerprint) {
         auditEvent('auth.login_failed', 'admin', false);
         throw httpError(401, '管理员密码错误');
       }
@@ -416,10 +441,10 @@ export async function createAdmin(options = {}) {
   const system = createSystemRoutes({
     store, metrics, requestAudit, tokenUsageStore, audit, auditEvent, serviceStatus, statePayload, runtimeInfo,
     currentAdminPort, routerPort, configWarnings, incomingConfig,
-    redactedConfig, restartRequired, projectRoot, backupDir, auth, acquireLogin,
+    readAuthJson, restartRequired, projectRoot, backupDir, auth, acquirePasswordSlot,
   });
 
-  async function handleApi(req, res, url, parts) {
+  async function handleApi(req, res, url, parts, expectedFingerprint) {
     const method = req.method;
     const session = requireSession(req);
     if (MUTATING.has(method)) {
@@ -430,29 +455,23 @@ export async function createAdmin(options = {}) {
     }
 
     if (parts[1] === 'auth') {
-      if (parts[2] === 'logout' && method === 'POST') {
-        sessions.destroy(req);
-        clearSessionCookie(res);
-        auditEvent('auth.logout', 'admin', true);
-        sendJson(res, 200, { ok: true });
-        return;
-      }
       if (parts[2] === 'password' && method === 'POST' && parts.length === 3) {
         requireLocal(req);
-        const body = await readJson(req);
-        const releaseLogin = acquireLogin(req);
+        const body = await readAuthJson(req, ['currentPassword', 'newPassword'], 13 * 1024);
+        const releaseLogin = acquirePasswordSlot();
+        let saved;
         try {
           const valid = await auth.verify(body.currentPassword);
           if (!valid) throw httpError(401, '当前密码错误');
           try { assertPassword(body.newPassword); } catch { throw httpError(400, '新密码格式无效，至少需要 ' + ADMIN_PASSWORD_MIN_LENGTH + ' 个字符'); }
-          try { await auth.setPassword(body.newPassword); }
-          catch { throw httpError(500, '无法保存管理员密码，请在本机检查密码文件'); }
+          try { saved = await auth.setPassword(body.newPassword, { expectedFingerprint }); }
+          catch (error) {
+            if (error.code === 'ESTALE') throw httpError(409, '管理员密码已更新，请重新登录');
+            if (error.code === 'EBUSY') throw httpError(503, '密码文件正忙，请稍后重试');
+            throw httpError(500, '无法保存管理员密码，请在本机检查密码文件');
+          }
         } finally { releaseLogin(); }
-        sessions.clear();
-        authFingerprint = undefined;
-        // Refresh the auth fingerprint first; otherwise the new session would be
-        // dropped by the rotation check on the next request.
-        await authState();
+        if ((await authState()).fingerprint !== saved.fingerprint) throw httpError(409, '管理员密码已更新，请重新登录');
         const fresh = sessions.create(req);
         setSessionCookie(res, fresh.raw, fresh.maxAge);
         auditEvent('auth.password_change', 'admin', true);
@@ -527,34 +546,63 @@ export async function createAdmin(options = {}) {
   }
 
   async function handle(req, res) {
+    const requestId = randomUUID();
+    const started = Date.now();
+    let action = 'other', stage = 'request', decision = 'allowed', recorded = false;
+    const recordSecurity = () => {
+      if (recorded) return;
+      recorded = true;
+      const status = res.writableFinished ? res.statusCode : 499;
+      if (status < 400 && !action.startsWith('auth.')) return;
+      const client = clientFor(req);
+      securityLog.record({ event: 'admin_security', time: Date.now(), request_id: requestId,
+        action, status, decision: status === 499 ? 'aborted' : decision,
+        peer_ip: client.peer, client_ip: client.ip, client_ip_source: client.source,
+        transport: req.socket.encrypted ? 'tls' : req[PUBLIC_ORIGIN_REQUEST] ? 'https_proxy' : 'http',
+        duration_ms: Date.now() - started });
+    };
+    res.once('finish', recordSecurity);
+    res.once('close', recordSecurity);
+    res.setHeader('x-request-id', requestId);
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('referrer-policy', 'no-referrer');
     res.setHeader('permissions-policy', 'geolocation=(), microphone=(), camera=()');
     try {
-      assertTrustedRequest(req);
       const url = new URL(req.url, 'http://127.0.0.1');
-      // Upgrade the document at the trusted public proxy, before an HTTP page
-      // can issue module requests with an Origin that is deliberately rejected.
-      // This header only selects a redirect to the configured HTTPS origin; it
-      // never establishes host/transport trust or bypasses Origin validation.
-      if (req[PUBLIC_ORIGIN_REQUEST] && !req.socket.encrypted &&
-          req.headers['x-forwarded-proto'] === 'http' &&
-          (req.method === 'GET' || req.method === 'HEAD') &&
-          (url.pathname === '/' || url.pathname === '/index.html')) {
-        res.writeHead(308, { location: publicOrigin.origin + url.pathname + url.search, 'cache-control': 'no-store' });
+      const authAction = /^\/api\/auth\/(login|logout|setup|password|status)$/.exec(url.pathname);
+      action = authAction ? 'auth.' + authAction[1] : url.pathname.startsWith('/api/') ? 'api' : 'document';
+      stage = 'trust';
+      const redirect = assertTrustedRequest(req, url);
+      if (redirect) {
+        res.writeHead(308, { location: redirect, 'cache-control': 'no-store' });
         res.end();
         return;
       }
       if (url.pathname === '/healthz') { sendJson(res, 200, { status: 'ok', service: 'admin' }); return; }
       if (res.destroyed || res.writableEnded) return;
+      stage = 'admission';
       const limits = rateLimits.admin;
-      const release = limiter.acquire([
-        { id: 'admin:requests', maxConcurrent: limits.maxConcurrent, rpm: limits.rpm },
-        { id: 'admin:peer:' + peerFor(req), maxConcurrent: limits.perIpMaxConcurrent, rpm: limits.perIpRpm },
-      ]);
+      const logout = req.method === 'POST' && url.pathname === '/api/auth/logout';
+      // Classify solely from in-memory session state. Invalid CSRF uses normal
+      // admission and cannot consume the capacity reserved for revocation.
+      const logoutSession = logout && sessions.fromRequest(req, { touch: false });
+      const verifiedLogout = logoutSession && safeEqual(logoutSession.record.csrf, req.headers['x-csrf-token']);
+      let release;
+      if (logout && (!logoutSession || verifiedLogout)) {
+        const budget = verifiedLogout
+          ? { id: 'logout:authenticated', maxConcurrent: 8, rpm: 60 }
+          : { id: 'logout:anonymous', maxConcurrent: 4, rpm: 30 };
+        release = logoutLimiter.acquire([budget]);
+      } else {
+        release = limiter.acquire([
+          { id: 'admin:requests', maxConcurrent: limits.maxConcurrent, rpm: limits.rpm },
+          { id: 'admin:peer:' + peerFor(req), maxConcurrent: limits.perIpMaxConcurrent, rpm: limits.perIpRpm },
+        ]);
+      }
       // Both events may fire, including on abort; limiter releases are idempotent.
       res.once('finish', release);
       res.once('close', release);
+      stage = 'handler';
       if (url.pathname.startsWith('/assets/') || url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/favicon.ico') {
         await serveStatic(req, res, url.pathname);
         return;
@@ -562,6 +610,14 @@ export async function createAdmin(options = {}) {
       if (!url.pathname.startsWith('/api/')) throw httpError(404, '页面不存在');
       if (MUTATING.has(req.method) && req.headers['content-type'] && !String(req.headers['content-type']).startsWith('application/json')) {
         throw httpError(415, '请求必须使用 application/json');
+      }
+      if (logout) {
+        if (logoutSession && !verifiedLogout) throw httpError(403, 'CSRF 校验失败，请刷新页面后重试');
+        if (verifiedLogout) sessions.destroy(req);
+        clearSessionCookie(res);
+        auditEvent('auth.logout', 'admin', true);
+        sendJson(res, 200, { ok: true });
+        return;
       }
       if (await handleAuthRoutes(req, res, url.pathname)) return;
       const parts = url.pathname.split('/').filter(Boolean).map(decodeSegment);
@@ -573,10 +629,17 @@ export async function createAdmin(options = {}) {
       }
       if (currentAuth.error) throw httpError(500, currentAuth.error);
       if (!parts[1]) throw httpError(404, '未知管理接口');
-      await handleApi(req, res, url, parts);
-    } catch (error) { handleError(res, error); }
+      await handleApi(req, res, url, parts, currentAuth.fingerprint);
+    } catch (error) {
+      decision = stage === 'trust' ? 'trust_rejected' : error?.status === 429
+        ? (stage === 'admission' ? 'request_limited' : 'login_limited')
+        : error?.status === 401 ? (action === 'auth.login' ? 'login_failed' : 'unauthorized')
+        : error?.status === 403 ? 'forbidden' : 'error';
+      handleError(res, error);
+    }
   }
 
+  const securityLog = await createAdminSecurityLog(join(runDir, 'admin-security'));
   const server = http.createServer((req, res) => { handle(req, res).catch(error => handleError(res, error)); });
   server.requestTimeout = 60000;
   server.headersTimeout = 15000;
@@ -585,10 +648,13 @@ export async function createAdmin(options = {}) {
   const prune = setInterval(() => sessions.prune(), 10 * 60 * 1000);
   prune.unref?.();
   const closeServer = server.close;
-  server.close = function (...args) {
+  server.close = function (callback) {
     stopLimitsRefresh();
     clearInterval(prune);
-    return closeServer.apply(this, args);
+    return closeServer.call(this, error => {
+      if (options.closeSecurityLogOnClose === false) { callback?.(error); return; }
+      securityLog.close().then(() => callback?.(error), logError => callback?.(error ?? logError));
+    });
   };
   server.on('close', () => { stopLimitsRefresh(); clearInterval(prune); });
   server.on('close', () => {
@@ -597,6 +663,8 @@ export async function createAdmin(options = {}) {
   server.adminAuthPath = authPath;
   server.adminBackupDir = backupDir;
   server.adminMetrics = metrics;
+  server.flushSecurityLog = () => securityLog.flush();
+  server.closeSecurityLog = () => securityLog.close();
   await authState();
   scheduleLimitsRefresh();
   return server;

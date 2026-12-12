@@ -1,3 +1,4 @@
+import { redactedConfig } from './admin-config-redaction.mjs';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ export function createSystemRoutes(context) {
   const {
     store, metrics, requestAudit, tokenUsageStore, audit, auditEvent, serviceStatus, statePayload, runtimeInfo,
     currentAdminPort, routerPort, configWarnings, incomingConfig,
-    redactedConfig, restartRequired, projectRoot, backupDir, auth, acquireLogin,
+    readAuthJson, restartRequired, projectRoot, backupDir, auth, acquirePasswordSlot,
   } = context;
 
   async function handle(req, res, url, parts) {
@@ -175,11 +176,10 @@ export function createSystemRoutes(context) {
           return true;
         }
         if (method === 'POST') {
-          const body = await readJson(req);
+          const body = await readAuthJson(req, ['mode', 'password']);
           if (body.mode !== 'raw' && body.mode !== 'redacted') throw httpError(400, '导出模式无效');
           if (typeof body.password !== 'string' || !body.password) throw httpError(400, '请输入管理员密码');
-          // Raw exports are step-up protected and share the login brute-force budget.
-          const release = acquireLogin(req);
+          const release = acquirePasswordSlot();
           let valid;
           try { valid = await auth.verify(body.password); }
           finally { release(); }
@@ -243,7 +243,7 @@ export function createSystemRoutes(context) {
         catch { throw httpError(400, '备份不存在或不可读'); }
         // Downloads are for inspection and sharing; credentials never leave the
         // server through this route. Restore still reads the raw file locally.
-        const config = redactedConfig(raw);
+        const config = redactedConfig(raw, { historical: true });
         const filename = name.replace(/\.json$/i, '') + '.redacted.json';
         auditEvent('backup.download', name, true);
         sendText(res, 200, JSON.stringify(config, null, 2) + '\n', 'application/json; charset=utf-8', {

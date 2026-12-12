@@ -22,7 +22,7 @@ export class SessionStore {
     return { raw, ...record, maxAge: Math.floor(SESSION_ABSOLUTE_MS / 1000) };
   }
 
-  fromRequest(req) {
+  fromRequest(req, { touch = true } = {}) {
     const raw = parseCookies(req.headers.cookie)[cookieName(req)];
     if (typeof raw !== 'string' || !/^[a-f0-9]{64}$/.test(raw)) return null;
     const hash = digest(raw);
@@ -33,8 +33,10 @@ export class SessionStore {
       this.sessions.delete(hash);
       return null;
     }
-    record.lastSeen = now;
-    record.expiresAt = Math.min(record.createdAt + SESSION_ABSOLUTE_MS, now + SESSION_IDLE_MS);
+    if (touch) {
+      record.lastSeen = now;
+      record.expiresAt = Math.min(record.createdAt + SESSION_ABSOLUTE_MS, now + SESSION_IDLE_MS);
+    }
     return { raw, hash, record };
   }
 

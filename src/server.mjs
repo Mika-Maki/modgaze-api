@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readRawConfig, validateStartupConfig } from './config.mjs';
 import { createRouter } from './router.mjs';
+import { createRequestAuditLog } from './request-audit-log.mjs';
 import { createMetrics } from './metrics.mjs';
 import { createAdmin } from './admin.mjs';
 import { createTLSListener } from './tls.mjs';
@@ -43,9 +44,13 @@ try {
     const metrics = createMetrics();
     const responseScope = await openResponseLedger({ directory: resolve(runDir, 'response-scope') });
     const tokenUsageStore = createTokenUsageStore({ directory: resolve(runDir, 'token-usage') });
+    const requestAuditLog = await createRequestAuditLog(resolve(runDir, 'request-audit')).catch(() => {
+      console.error(JSON.stringify({ event: 'request_audit_log_error' }));
+      return null;
+    });
     let currentCompiled = compiled;
     const logger = record => { if (currentCompiled.accessLog === true) console.log(JSON.stringify(record)); };
-    const server = createRouter(resolved, { logger, responseScope, tokenUsageStore, onRequest: metrics.record, onAudit: entry => console.log(JSON.stringify({ event: 'audit', ...entry })) });
+    const server = createRouter(resolved, { logger, responseScope, tokenUsageStore, onRequest: metrics.record, onAudit: entry => requestAuditLog?.record({ event: 'audit', ...entry }) });
     const secureServer = tls ? createTLSListener(server, tls) : null;
     async function reload(next) {
       const result = server.reload(next);
@@ -71,7 +76,10 @@ try {
       finishingShutdown = true;
       clearTimeout(shutdownTimer);
       try {
-        const closed = await Promise.allSettled([responseScope.close(), tokenUsageStore.close()]);
+        // A security-log failure must not skip draining ownership and usage data.
+        const closed = await Promise.allSettled([
+          admin?.closeSecurityLog(), requestAuditLog?.close(), responseScope.close(), tokenUsageStore.close(),
+        ]);
         if (closed.some(result => result.status === 'rejected')) throw new Error('Storage close failed');
         process.exit(0);
       }
@@ -131,6 +139,8 @@ try {
             tlsAllowedHosts: raw.adminHttps?.allowedHosts ?? [],
             allowedHosts: raw.adminAllowedHosts ?? [],
             publicOrigin: raw.adminPublicOrigin,
+            trustedProxy: raw.adminTrustedProxy,
+            closeSecurityLogOnClose: false,
             routerPort: () => server.address()?.port ?? compiled.port,
             reload,
             metrics,
@@ -158,6 +168,7 @@ try {
           console.error(JSON.stringify({ event: 'admin_error', code: error.code ?? 'UNKNOWN' }));
           try { admin?.closeAllConnections(); admin?.close(); } catch {}
           try { secureAdmin?.closeAllConnections(); secureAdmin?.close(); } catch {}
+          try { await admin?.closeSecurityLog(); } catch {}
           admin = null; secureAdmin = null;
           if (adminTLS) {
             server.closeAllConnections(); server.close();

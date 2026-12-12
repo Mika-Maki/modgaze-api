@@ -3,7 +3,7 @@ import {
   PROTOCOL_LABEL, PROTOCOL_AUTH, showTestResult, setTestLoading,
 } from './core.js';
 import { loadState } from './data.js';
-import { enterApp } from './auth.js';
+import { enterApp, showAuth } from './auth.js';
 import { navigate, showOffline } from './router.js';
 import { openSecretModal } from './dialogs.js';
 import { reasoningFromForm } from './reasoning.js';
@@ -194,27 +194,26 @@ export async function handleSubmit(event) {
   if (!form) return;
   event.preventDefault();
   const kind = form.dataset.form;
+  if (form.querySelector('[type="submit"]')?.disabled) return;
   const session = app.csrf;
   const fd = new FormData(form);
-  if (kind === 'auth-login') {
+  if (kind === 'auth-login' || kind === 'auth-setup') {
     await withForm(form, async () => {
+      const setup = kind === 'auth-setup';
       const password = String(fd.get('password') || '');
       if (!password) throw fieldError('password', '请输入管理员密码');
-      const result = await api('/api/auth/login', { method: 'POST', body: { password }, csrf: false });
-      app.csrf = result.csrfToken;
-      await enterApp({ verifySession: true });
-    });
-    return;
-  }
-  if (kind === 'auth-setup') {
-    await withForm(form, async () => {
-      const password = String(fd.get('password') || '');
-      const confirm = String(fd.get('confirm') || '');
-      if (password.length < 10) throw fieldError('password', '密码至少需要 10 个字符');
-      if (password !== confirm) throw fieldError('confirm', '两次输入的密码不一致');
-      const result = await api('/api/auth/setup', { method: 'POST', body: { password }, csrf: false });
-      app.csrf = result.csrfToken;
-      await enterApp({ verifySession: true });
+      if (setup && password.length < 10) throw fieldError('password', '密码至少需要 10 个字符');
+      if (setup && password !== fd.get('confirm')) throw fieldError('confirm', '两次输入的密码不一致');
+      try {
+        await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: { password }, csrf: false });
+      } catch (error) {
+        if (error.network) throw new Error('暂时无法连接管理服务。连接恢复后，请重新输入密码。');
+        throw error;
+      } finally { form.reset(); }
+      if (!form.isConnected) return;
+      form.remove();
+      try { await enterApp({ verifySession: true }); }
+      catch (error) { showAuth('login', { loginError: error.message }); }
     });
     return;
   }
@@ -553,9 +552,11 @@ export async function handleSubmit(event) {
       const confirm = String(fd.get('confirm') || '');
       if (newPassword.length < 10) throw fieldError('newPassword', '新密码至少 10 个字符');
       if (newPassword !== confirm) throw fieldError('confirm', '两次输入的新密码不一致');
-      const result = await api('/api/auth/password', { method: 'POST', body: { currentPassword, newPassword } });
+      let result;
+      try { result = await api('/api/auth/password', { method: 'POST', body: { currentPassword, newPassword } }); }
+      finally { form.reset(); }
+      if (app.csrf !== session) return;
       app.csrf = result.csrfToken;
-      form.reset();
       toast('管理员密码已更新', 'success', '旧会话已全部失效');
     });
     return;

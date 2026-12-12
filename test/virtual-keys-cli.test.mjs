@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, writeFile, rm, stat, link, symlink, chmod, chown, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -15,6 +15,7 @@ async function fixture(t, config) {
   await mkdir(join(root, 'scripts'));
   await mkdir(join(root, 'config'));
   await cp(new URL('../scripts/virtual-keys.mjs', import.meta.url), join(root, 'scripts/virtual-keys.mjs'));
+  await cp(new URL('../scripts/private-files.mjs', import.meta.url), join(root, 'scripts/private-files.mjs'));
   const path = join(root, 'config/local.json');
   await writeFile(path, JSON.stringify(config), { mode: 0o600 });
   return { root, path, run: env => run(process.execPath, [join(root, 'scripts/virtual-keys.mjs')], { env: { ...process.env, ...env } }) };
@@ -81,3 +82,38 @@ test('CLI generates MergedGroup client keys without replacing its shared upstrea
   assert.deepEqual(JSON.parse(await readFile(f.path, 'utf8')), saved);
   assert.ok(!again.stdout.includes(saved.groups[0].virtualApiKeys[0]));
 });
+
+test('CLI replaces the client export inode with a private file', async t => {
+  const f = await fixture(t, config());
+  const output = join(f.root, 'config/virtual-keys.private.json');
+  await writeFile(output, 'previous', { mode: 0o644 });
+  const previous = await stat(output);
+  await f.run({ [ENV]: KEY });
+  const next = await stat(output);
+  assert.notEqual(next.ino, previous.ino);
+  assert.equal(next.mode & 0o777, 0o600);
+  const exported = JSON.parse(await readFile(output));
+  const saved = JSON.parse(await readFile(f.path));
+  assert.deepEqual(exported[0].virtualApiKeys, saved.groups[0].virtualApiKeys);
+});
+
+for (const kind of ['symlink', 'hardlink', 'foreign']) {
+  test('CLI refuses a ' + kind + ' client export before updating config', async t => {
+    if (kind === 'foreign' && process.geteuid() !== 0) return t.skip('requires foreign ownership');
+    const f = await fixture(t, config());
+    const before = await readFile(f.path);
+    const directory = join(f.root, 'config');
+    const output = join(directory, 'virtual-keys.private.json');
+    const reference = kind === 'foreign' ? output : join(f.root, 'other');
+    await writeFile(reference, 'original');
+    await chmod(reference, 0o644);
+    if (kind === 'symlink') await symlink(reference, output);
+    if (kind === 'hardlink') await link(reference, output);
+    if (kind === 'foreign') await chown(reference, 65534, 65534);
+    await assert.rejects(f.run({ [ENV]: KEY }), { code: 1 });
+    assert.equal(await readFile(reference, 'utf8'), 'original');
+    assert.equal((await stat(reference)).mode & 0o777, 0o644);
+    assert.deepEqual(await readFile(f.path), before);
+    assert.deepEqual((await readdir(directory)).sort(), ['local.json', 'virtual-keys.private.json']);
+  });
+}

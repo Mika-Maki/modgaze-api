@@ -60,7 +60,7 @@ npm run service:stop
 
 前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话。
 
-通过管理台保存配置会热重载路由（正在进行的请求不受影响）。手动改 `config/local.json` 后，可在管理台点「重载配置」或执行 `npm run service:restart`。监听地址/端口和管理台端口变更需要重启进程后生效。npm run import 在配置已存在时不会覆盖；从源文档重建（npm run import:preparation）默认拒绝覆盖，确认后用 `npm run import:preparation -- --force`，会替换手工配置，先自行备份或先点「立即备份」。
+通过管理台保存配置会热重载路由（正在进行的请求不受影响）。手动改 `config/local.json` 后，可在管理台点「重载配置」或执行 `npm run service:restart`。监听地址/端口和管理台端口变更需要重启进程后生效。npm run import 在配置已存在时不会覆盖；从源文档重建（npm run import:preparation）默认拒绝覆盖，使用 `npm run import:preparation -- --force` 时，先将旧文件原样备份到项目 `run/backups/backup-<时间>-preparation-<UUID>.json`，再原子替换。备份失败时保留旧配置；自定义 `--output` 也使用项目备份目录。
 
 ## WebUI 管理台（8788）
 
@@ -74,7 +74,7 @@ npm run service:stop
 - **系统与维护**：修改监听地址、路由端口、管理台端口、请求体上限、超时和访问日志；热重载配置；重启 service 托管进程；查看运行时与文件路径。
 - **备份与恢复**：每次写配置前自动备份，保留最近 40 份；可手动打标签、恢复、删除。下载仅限本机控制台，且内容已脱敏（凭证为占位符）。
 - **配置导入导出**：脱敏配置可直接下载；完整配置必须重新输入管理员密码后才会由服务端返回。粘贴/选择 JSON 先校验再导入，校验失败不会写盘。
-- **审计**：保留登录、分组、设置等管理动作历史；新增可配置请求审计，支持 Request IP、Input / Output / Reasoning Token、System Prompt、Model、Group、Key 指纹独立开关，并按 Tunnel 传来的真实 IP 分类。请求审计默认关闭，配置热生效；详见 [请求审计与 Tunnel 真实 IP](docs/request-audit.md)。
+- **审计**：保留登录、分组、设置等管理动作历史；新增可配置请求审计，支持 Request IP、Input / Output / Reasoning Token、System Prompt、Model、Group、Key 指纹独立开关，并按 Tunnel 传来的真实 IP 分类。请求审计默认关闭，配置热生效。
 
 ### MergedGroup 共享上游池
 
@@ -91,6 +91,8 @@ npm run service:stop
 在 MR 虚拟 Key 的创建或编辑窗口设置 USD、CNY 各自的累计金额上限；0 或留空表示不限。某币种的已结算费用达到上限时，后续该币种的计价请求返回 `429 billing_quota_exceeded`。已放行请求仍可完成；只结算上游实际报告且可计价的用量，因此这不是供应商账单的硬上限。
 
 Responses 用量按响应生命周期结算：后台任务保留创建时的价格快照，后续获取最终用量时入账；重复 GET、并发轮询和服务重启均不会重复累计。设置 Token 或金额限额的 Key 有待结算后台任务时，新生成请求返回 `429 response_settlement_pending`；读取、取消和完成结算继续可用。JSON、SSE 和压缩响应通过增量提取读取上游用量，大响应不再受原审计缓冲的 1 MiB 门槛影响。恢复方式和升级规则见 [Responses 用量结算](docs/response-accounting.md)。
+
+设限 Key 的 Chat Completions 流式请求强制启用 `stream_options.include_usage`，发送前登记待结算状态，同一预算下的新增生成在结算前返回 `429 chat_settlement_pending`。缺少终态用量、断流和进程重启后保留待结算记录，管理员可按上游实际计数使用[本地对账命令](scripts/reconcile-chat-usage.mjs)恢复。
 
 ### 视觉系统与动效
 

@@ -291,6 +291,7 @@ function openBackupModal() {
 function passwordPrompt(options) {
   return new Promise(function (resolve) {
     let settled = false;
+    let input;
     const finish = function (value) {
       if (settled) return;
       settled = true;
@@ -307,12 +308,16 @@ function passwordPrompt(options) {
         '<div class="field mt-3"><label for="prompt-password">管理员密码</label><input class="input" id="prompt-password" name="password" type="password" autocomplete="current-password" required></div>' +
         '<div class="form-error mt-3" role="alert"></div></form>',
       footer: '<button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn ' + (options.danger ? 'btn-danger' : 'btn-primary') + '" type="submit" form="password-prompt-form">' + esc(options.confirmLabel || '验证') + '</button>',
-      onClose: function () { if (!settled) { settled = true; resolve(null); } },
+      onClose: function () {
+        if (input) input.value = '';
+        if (!settled) { settled = true; resolve(null); }
+      },
     });
     const form = $('#password-prompt-form');
+    input = $('#prompt-password');
     form.addEventListener('submit', function (event) {
       event.preventDefault();
-      const password = $('#prompt-password').value;
+      const password = input.value;
       if (!password) {
         const error = form.querySelector('.form-error');
         error.textContent = '请输入管理员密码';

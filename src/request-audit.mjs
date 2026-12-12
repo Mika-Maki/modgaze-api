@@ -107,7 +107,7 @@ function usageFields(parsed) {
 // Observes only JSON bodies and SSE frames. One bounded byte buffer avoids
 // unbounded fragment arrays, unterminated lines and split UTF-8 decoding errors.
 // Oversized JSON is ignored; oversized SSE frames are skipped until a blank line.
-export function createAuditObserver(contentType, onUsage, { tokenUsage = false, protocol, onResponseState, onProtocolError } = {}) {
+export function createAuditObserver(contentType, onUsage, { tokenUsage = false, protocol, onResponseState, onProtocolError, onTerminalChatUsage } = {}) {
   const type = typeof contentType === 'string' ? contentType.trim() : '';
   const sse = /^text\/event-stream(?:\s*;|$)/i.test(type);
   const json = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(type);
@@ -165,7 +165,7 @@ export function createAuditObserver(contentType, onUsage, { tokenUsage = false, 
     } catch { /* Malformed upstream data or audit callbacks cannot break traffic. */ }
   }
   // Accounting cannot inherit the audit preview's document-size cutoff.
-  if (tokenUsage) return createUsageProjection(contentType, acceptUsage);
+  if (tokenUsage) return createUsageProjection(contentType, acceptUsage, onTerminalChatUsage);
   function parse(text) { try { acceptUsage(JSON.parse(text)); } catch {} }
   function append(bytes) {
     if (overflow || bytes.length === 0) return;

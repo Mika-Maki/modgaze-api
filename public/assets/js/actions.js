@@ -3,7 +3,7 @@ import {
   confirmModal, openModal, routerV1, copyToClipboard, downloadText, toggleTheme, copyEndpoint, PROTOCOL_LABEL,
 } from './core.js';
 import { loadState, loadTokenBackups, createTokenBackup } from './data.js';
-import { bootAuth, showAuth } from './auth.js';
+import { bootAuth, logout } from './auth.js';
 import { navigate, navigateFromHub, render, showOffline } from './router.js';
 import { filterGroups } from './views/groups.js';
 import {
@@ -331,19 +331,6 @@ async function exportConfigRaw() {
   downloadText('modgaze-config-private.json', JSON.stringify(result.config, null, 2) + '\n');
   toast('完整配置已下载');
 }
-async function logout() {
-  try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch {}
-  app.authenticated = false;
-  app.csrf = null;
-  app.data = null;
-  app.stats = null;
-  app.reveals.clear();
-  closeModal();
-  $('#app').classList.add('hidden');
-  showAuth('login');
-  toast('已退出登录', 'info');
-}
-
 async function runCommand(command) {
   closeModal();
   if (command === 'overview') return navigate('#/overview');

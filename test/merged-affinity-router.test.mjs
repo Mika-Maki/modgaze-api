@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { createRouter } from '../src/router.mjs';
 
 async function listen(t, server) {
@@ -9,7 +10,7 @@ async function listen(t, server) {
   return 'http://127.0.0.1:' + server.address().port;
 }
 
-async function fixture(t, { dropFirst = false, type = 'merged' } = {}) {
+async function fixture(t, { dropFirst = false, type = 'merged', routerOptions } = {}) {
   const operations = new Map(), calls = [];
   let executions = 0, dropped = false;
   const upstream = http.createServer(async (req, res) => {
@@ -30,7 +31,7 @@ async function fixture(t, { dropFirst = false, type = 'merged' } = {}) {
     { id: 'b', protocol: 'chat', baseURL: baseURL + '/b', apiKeys: ['sk-account-c'] },
   ];
   else { group.routes = { chat: { baseURL } }; group.upstreamApiKey = 'sk-account-a'; }
-  const raw = { groups: [group] }, router = createRouter(raw);
+  const raw = { groups: [group] }, router = createRouter(raw, routerOptions);
   const origin = await listen(t, router);
   const send = async (idem, { target = origin, path = '/v1/chat/completions', body = { model: 'm', messages: [] } } = {}) => {
     const response = await fetch(target + path, { method: 'POST', headers: { authorization: 'Bearer mr-affinity-client', 'content-type': 'application/json', ...(idem === undefined ? {} : { 'idempotency-key': idem }) }, body: JSON.stringify(body) });
@@ -101,4 +102,32 @@ test('Responses continuation pin and idempotent retry agree on the original URL/
   assert.equal(third.status, 200);
   assert.equal(second.json.execution, third.json.execution);
   assert.equal(f.calls.at(-1).key, original.key);
+});
+
+test('resource, expanded-body and quota refusals leave affinity capacity available for dispatch', async t => {
+  const events = [];
+  let denied = true;
+  const f = await fixture(t, {routerOptions:{
+    logger:event => events.push(event),
+    tokenUsageStore:{ check() { if (denied) throw Object.assign(new Error('Quota exhausted'), {status:429}); } },
+  }});
+  const group = f.raw.groups[0];
+  const keyId = createHash('sha256').update(group.virtualApiKeys[0]).digest('hex').slice(0,16);
+  group.virtualKeyMeta = { [keyId]:{tokenLimits:{totalTokens:1}} };
+  group.models[0].systemPrompt = 'Configured system prompt for dispatch';
+  f.raw.maxBodyBytes = 70;
+  f.router.reload(f.raw);
+  assert.equal((await f.send('authorization', {body:{model:'m', file_id:'unowned'}})).status, 403);
+  assert.equal((await f.send('size')).status, 413);
+  f.raw.maxBodyBytes = 256;
+  f.router.reload(f.raw);
+  assert.equal((await f.send('quota')).status, 429);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(events.map(event => [event.affinity_entries, event.affinity_rejected_before_send]), [[0,1],[0,1],[0,1]]);
+  assert.equal(events[1].upstream_bytes, 0);
+  assert.equal(events[1].request_expansion_limit, 70);
+  denied = false;
+  assert.equal((await f.send('quota')).status, 200);
+  assert.equal(events.at(-1).affinity_entries, 1);
+  assert.equal(events.at(-1).affinity_rejected_before_send, 0);
 });

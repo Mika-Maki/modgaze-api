@@ -511,3 +511,122 @@ body[data-route="console"] .group-card-body a:active { opacity: .7; }
   from { background-position: -20% 0, 0 0, 0 0; }
   to { background-position: 120% 0, 0 0, 0 0; }
 }
+
+/* Route changes move focus to the page heading (router.js) so screen readers announce the new page.
+   That programmatic focus target is not interactive, so it should not paint a focus ring. */
+#view[tabindex="-1"]:focus, #view h1[tabindex="-1"]:focus { outline: none; }
+
+/* Group detail: each column sizes to its own content instead of stretching to the taller column. */
+body[data-route="console"] .overview-grid { align-items: start; }
+body[data-route="console"] .overview-grid > .settings-stack { align-content: start; }
+
+/* Key rows are bottom-ruled only; a leftover radius curled the rule into an inset line. */
+body[data-route="console"] .key-row { border-radius: 0; }
+body[data-route="console"] .key-row:last-child { border-bottom-width: 0; }
+
+/* Narrow management headings: title block takes the full row, actions wrap beneath it.
+   Same selector as the base `flex: 1` rule above so this later rule wins on order, not !important. */
+@media (max-width: 640px) {
+  body[data-route="console"] .management-heading > div:first-of-type { flex: 1 1 100%; min-width: 0; }
+}
+
+/* ---------- Visual pass: one frame per card, one heading voice, gilt carried over from the hub ---------- */
+
+/* One frame per card: the head loses its own band and rule; inner notes are tinted instead of boxed. */
+body[data-route="console"] :is(.panel,.card,.key-group-block) {
+  position: relative;
+  background: color-mix(in srgb, var(--bg-elev) 55%, var(--bg));
+  border-color: color-mix(in srgb, var(--line) 75%, transparent);
+}
+body[data-route="console"] .panel .panel-head { background: transparent; border-bottom: 0; padding-bottom: 4px; }
+body[data-route="console"] .panel .panel-body { padding-top: 14px; }
+body[data-route="console"] :is(.route-card,.service-card,.secret-line,.info-box,.warning-box,.test-result,.import-summary div,.runtime-item,.inline-stat) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--control) 42%, transparent);
+}
+body[data-route="console"] .route-card { border-top-width: 1px; }
+body[data-route="console"] .warning-box { box-shadow: inset 2px 0 0 var(--accent); }
+
+/* The hub's gilt hairline, carried onto cards: bright at the left edge, fading out. */
+body[data-route="console"] :is(.panel,.stat-card)::before {
+  display: block;
+  content: "";
+  position: absolute;
+  inset: -1px 0 auto;
+  height: 1px;
+  pointer-events: none;
+  transform: none;
+  background: linear-gradient(90deg, var(--gilt, var(--accent)), color-mix(in srgb, var(--gilt, var(--accent)) 28%, transparent) 38%, transparent 78%);
+  opacity: .55;
+}
+body[data-route="console"] .stat-card::before { opacity: .9; }
+
+/* Stat cards: no box, just the gilt rule; readable labels, larger figures. */
+body[data-route="console"] .stat-card { position: relative; background: transparent; border: 0; border-top: 1px solid var(--line); }
+body[data-route="console"] .stat-card:hover { border-color: transparent; border-top-color: var(--line-strong); }
+body[data-route="console"] .stat-icon { border-color: transparent; color: var(--accent); }
+body[data-route="console"] .stat-label { font: 500 12px/1.4 var(--font); letter-spacing: .06em; color: var(--muted); }
+body[data-route="console"] .stat-value { font-size: 38px; font-weight: 500; letter-spacing: -0.02em; margin-bottom: 10px; }
+body[data-route="console"] .stat-sub { font-size: 12px; color: var(--faint); }
+
+/* One heading voice: section headings use the text face so Latin and CJK never split across two families.
+   The display serif stays on page titles and the hub, where it carries the brand. */
+body[data-route="console"] :is(.panel-title,.group-card h3,.key-group-head h3) { font-family: var(--font); font-weight: 650; letter-spacing: .01em; }
+body[data-route="console"] .panel-title { font-size: 17px; }
+body[data-route="console"] .panel-sub { font-size: 12.5px; color: var(--muted); }
+body[data-route="console"] .group-list-entry h3 { font-size: 20px; }
+body[data-route="console"] .key-group-head { background: transparent; border-bottom-color: color-mix(in srgb, var(--line) 60%, transparent); }
+body[data-route="console"] .key-group-head h3 { font-size: 15px; }
+body[data-route="console"] .page-title { font-weight: 500; letter-spacing: .02em; }
+
+/* Group list: proportional columns instead of one wide name column and two pinned to the right. */
+@media (min-width: 1101px) {
+  body[data-route="console"] :is(.group-list-columns,.group-list-entry) { grid-template-columns: minmax(0,1.3fr) minmax(200px,1fr) minmax(280px,1fr); gap: 32px; }
+}
+body[data-route="console"] .group-list-entry .group-card-footer { justify-content: flex-start; gap: 12px; border-left-color: color-mix(in srgb, var(--line) 60%, transparent); }
+
+/* Key rows read as a list: row actions stay quiet until pointed at or focused. */
+body[data-route="console"] .key-row :is(.icon-btn,.btn) { border-color: transparent; background: transparent; }
+body[data-route="console"] .key-row :is(.icon-btn,.btn):is(:hover,:focus-visible) { border-color: var(--line-strong); background: var(--control); }
+
+/* Route rows join the other inner notes: tinted, unframed, row action quiet until pointed at. */
+body[data-route="console"] .route-item { border-color: transparent; border-radius: 2px; background: color-mix(in srgb, var(--control) 42%, transparent); }
+body[data-route="console"] .route-item:hover { border-color: transparent; background: color-mix(in srgb, var(--control) 70%, transparent); }
+body[data-route="console"] .route-item .icon-btn { border-color: transparent; background: transparent; }
+body[data-route="console"] .route-item .icon-btn:is(:hover,:focus-visible) { border-color: var(--line-strong); background: var(--control); }
+
+/* Narrow keys toolbar: the search field takes its own line; the count wraps beneath it. */
+@media (max-width: 640px) {
+  body[data-route="console"] .toolbar .search-field { flex: 1 1 100%; width: 100%; }
+}
+
+/* Pulse panel: tinted tiles and the tinted note already separate; keep the gap, drop the rule between them. */
+body[data-route="console"] .inline-stats + .divider { background: transparent; }
+
+/* Desktop key rows: the preview column fits the masked key (up to about half the row); the meta column takes the slack. */
+@media (min-width: 1101px) {
+  body[data-route="console"] .key-row { grid-template-columns: minmax(140px, 220px) fit-content(48%) minmax(130px, 1fr) auto; column-gap: 24px; }
+}
+
+/* Narrow panel heads: the title block wraps before the badge does, so badges stay top-right on every card.
+   Pulse tiles hold three short figures, so they stay on one line. */
+@media (max-width: 640px) {
+  body[data-route="console"] .panel-head > :first-child { flex: 1 1 12em; min-width: 0; }
+  body[data-route="console"] .panel-head > :not(:first-child) { flex: none; }
+  body[data-route="console"] .inline-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+  /* Upstream key form: the field gets its own line so its placeholder is readable; actions sit beneath, right-aligned. */
+  body[data-route="console"] .key-form { display: flex; flex-wrap: wrap; gap: 10px; }
+  body[data-route="console"] .key-form .input { flex: 1 1 100%; min-width: 0; }
+  body[data-route="console"] .key-form .btn { flex: none; margin-inline-start: auto; }
+  body[data-route="console"] .key-form ~ .flex.justify-between { flex-wrap: wrap; gap: 10px; }
+  body[data-route="console"] .key-form ~ .flex.justify-between .field-hint { flex: 1 1 100%; }
+  body[data-route="console"] .key-form ~ .flex.justify-between .btn { margin-inline-start: auto; }
+}
+
+/* Token usage tiles match the pulse tiles beside them: tinted, unframed. */
+body[data-route="console"] .token-usage-card { border-color: transparent; background: color-mix(in srgb, var(--control) 42%, transparent); box-shadow: none; }
+
+/* Key preview reads as text, not as a field: sized to its content, no well. Revealed keeps a faint tint as a cue. */
+body[data-route="console"] .key-secret code { flex: 0 1 auto; padding: 4px 2px; border-color: transparent; background: transparent; font-size: 12px; color: var(--text-soft); }
+body[data-route="console"] .key-secret code.revealed { padding-inline: 8px; border-color: transparent; background: color-mix(in srgb, var(--control) 42%, transparent); color: var(--text); }

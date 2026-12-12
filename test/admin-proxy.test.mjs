@@ -29,7 +29,7 @@ async function fixture(t, configured = true) {
   const request = (path, { method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const req = http.request({ host: '127.0.0.1', port, path, method, agent: false, headers: {
-      host: 'web.example', ...(payload ? { 'content-type': 'application/json' } : {}), ...headers,
+      host: 'web.example', ...(!headers.host || headers.host === 'web.example' ? { 'x-forwarded-proto': 'https' } : {}), ...(payload ? { 'content-type': 'application/json' } : {}), ...headers,
     } }, res => {
       let text = ''; res.on('data', chunk => text += chunk); res.on('error', reject);
       res.on('end', () => { let json; try { json = JSON.parse(text); } catch {} resolve({ status: res.statusCode, headers: res.headers, text, json }); });
@@ -95,7 +95,7 @@ test('HTTP public document entry redirects to its configured HTTPS origin before
     assert.equal(response.headers['set-cookie'], undefined);
   }
   assert.equal((await request('/', { headers: { 'x-forwarded-proto': 'https' } })).status, 200);
-  assert.equal((await request('/')).status, 200, 'a local proxy with no forwarded scheme remains supported');
+  assert.equal((await request('/', { headers: { 'x-forwarded-proto': '' } })).status, 403);
   const insecureModule = await request('/assets/app.js', { headers: { origin: 'http://web.example', 'x-forwarded-proto': 'http' } });
   assert.equal(insecureModule.status, 403, 'do not weaken HTTPS Origin validation to make HTTP modules work');
   assert.equal((await request('/api/auth/status', { headers: { origin: 'http://web.example', 'x-forwarded-proto': 'http' } })).status, 403);

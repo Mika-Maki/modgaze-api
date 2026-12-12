@@ -1,3 +1,5 @@
+import { trustedProxyAddresses } from './admin-client.mjs';
+
 // Listener validation is shared by startup and management preflight. It does
 // not bind sockets: occupied ports and DNS availability remain runtime checks.
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -42,6 +44,7 @@ export function validateListenerConfig(raw, { adminEnabled = true, adminPort: ov
     validateAllowedHosts(raw.adminAllowedHosts ?? []);
     validateAllowedHosts(raw.adminHttps?.allowedHosts ?? [], "TLS allowedHosts");
     validatePublicOrigin(raw.adminPublicOrigin);
+    trustedProxyAddresses(raw.adminTrustedProxy);
     adminTLS = validateTLSConfig(raw.adminHttps);
   }
   const ports = [raw.port ?? 8787, adminPort, tls?.port, adminTLS?.port].filter(port => port != null && port !== 0);

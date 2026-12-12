@@ -1,6 +1,9 @@
-import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { closeSync, openSync } from 'node:fs';
+import { link, lstat, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const scrypt = promisify(scryptCallback);
@@ -100,42 +103,67 @@ export class AdminAuth {
     return derived.length === record.hashBuffer.length && timingSafeEqual(derived, record.hashBuffer);
   }
 
-  async save(record, { exclusive = false } = {}) {
+  async withWriteLock(operation) {
+    // All writers open the same inode. SQLite's exclusive transaction is an OS
+    // lock that also releases on process exit. Never unlink the lock file.
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-    const text = JSON.stringify(record, null, 2) + '\n';
-    if (exclusive) {
-      const handle = await open(this.path, 'wx', 0o600);
-      try {
-        await handle.writeFile(text, 'utf8');
-        await handle.sync();
-      } finally { await handle.close(); }
-      await chmod(this.path, 0o600);
-      this.cached = null;
-      return await this.load({ force: true });
-    }
-    const temporary = join(dirname(this.path), '.' + basename(this.path) + '.' + randomBytes(8).toString('hex') + '.tmp');
-    const handle = await open(temporary, 'wx', 0o600);
+    const path = this.path + '.lock';
+    // Close the creation descriptor before another local SQLite handle can
+    // lock this inode. POSIX fcntl locks belong to the process.
+    try { closeSync(openSync(path, 'wx', 0o600)); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    const info = await lstat(path);
+    if (!info.isFile() || info.nlink !== 1 || (process.platform !== 'win32' &&
+        ((info.mode & 0o077) !== 0 || info.uid !== process.getuid()))) throw new Error('Unsafe admin password lock file');
+    const db = new DatabaseSync(path);
     try {
-      await handle.writeFile(text, 'utf8');
-      await handle.sync();
-    } finally { await handle.close(); }
-    try { await rename(temporary, this.path); }
-    catch (error) { await unlink(temporary).catch(() => {}); throw error; }
-    await chmod(this.path, 0o600);
-    this.cached = null;
-    return await this.load({ force: true });
+      db.exec('PRAGMA busy_timeout=0');
+      const deadline = performance.now() + 3000;
+      for (;;) {
+        try { db.exec('BEGIN EXCLUSIVE'); break; }
+        catch (error) {
+          if (error.errcode !== 5) throw error; // SQLITE_BUSY
+          if (performance.now() >= deadline) throw Object.assign(new Error('管理员密码文件正忙，请稍后重试'), { code: 'EBUSY' });
+          await delay(25);
+        }
+      }
+      return await operation();
+    } finally { db.close(); }
   }
 
-  async setPassword(password, { exclusive = false } = {}) {
-    assertPassword(password);
+  async save(record, { exclusive = false, expectedFingerprint } = {}) {
+    return await this.withWriteLock(async () => {
+      if (expectedFingerprint !== undefined && (await this.load({ force: true }))?.fingerprint !== expectedFingerprint) {
+        throw Object.assign(new Error('管理员密码已更新，请重新登录'), { code: 'ESTALE' });
+      }
+      const temporary = join(dirname(this.path), '.' + basename(this.path) + '.' + randomBytes(8).toString('hex') + '.tmp');
+      const handle = await open(temporary, 'wx', 0o600);
+      try {
+        try {
+          await handle.writeFile(JSON.stringify(record, null, 2) + '\n', 'utf8');
+          await handle.sync();
+        } finally { await handle.close(); }
+        if (exclusive) await link(temporary, this.path);
+        else await rename(temporary, this.path);
+      } finally {
+        await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      }
+      this.cached = null;
+      return await this.load({ force: true });
+    });
+  }
+
+  async setPassword(password, options = {}) {
     const record = await hashPassword(password);
-    const saved = await this.save(record, { exclusive });
+    const saved = await this.save(record, options);
     return { configured: true, updatedAt: saved.updatedAt, fingerprint: saved.fingerprint };
   }
 
   async remove() {
-    try { await unlink(this.path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    this.cached = null;
+    await this.withWriteLock(async () => {
+      try { await unlink(this.path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      this.cached = null;
+    });
   }
 }
 

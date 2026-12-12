@@ -133,3 +133,23 @@ test('conflicting active tool routes and colliding call identities reject locall
   cache.remember('route-b','responses',doc,{affinityScope:'owner-model'});
   assert.throws(()=>cache.route('owner-model','responses',request),e=>e.status===409);
 });
+
+test('over-budget cached fragments are rejected before cloning for every wire protocol', t => {
+  const cache = createReasoningReplay();
+  const tool = {id:'call_a', type:'tool_use', name:'lookup', input:{}};
+  const chatTool = {id:'call_a', type:'function', function:{name:'lookup', arguments:'{}'}};
+  const parts = [{type:'thinking', thinking:'fixture analysis', signature:'sig'}, tool];
+  cache.remember('scope','responses',doc);
+  cache.remember('scope','messages',{type:'message',role:'assistant',content:parts});
+  cache.remember('scope','chat',{choices:[{message:{role:'assistant',reasoning_content:'fixture analysis',tool_calls:[chatTool]}}]});
+  const clone = t.mock.method(globalThis, 'structuredClone');
+  const reject = () => { throw new RangeError('budget exhausted'); };
+  for (const [protocol, body] of [
+    ['responses', request],
+    ['responses', {input:[{type:'reasoning', id:thought.id}]}],
+    ['messages', {messages:[{role:'assistant',content:[tool]}]}],
+    ['messages', {messages:[{role:'assistant',content:[{type:'thinking',thinking:'fixture analysis'},tool]}]}],
+    ['chat', {messages:[{role:'assistant',tool_calls:[chatTool]}]}],
+  ]) assert.throws(() => cache.restore('scope', protocol, body, reject), /budget exhausted/);
+  assert.equal(clone.mock.callCount(), 0);
+});

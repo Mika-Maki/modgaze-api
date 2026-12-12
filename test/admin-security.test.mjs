@@ -34,7 +34,7 @@ async function fixture(t, { limits, optionLimits, configure, publicDir, reload }
     }
     return originalTimeout(callback, ms, ...args);
   });
-  const admin = await createAdmin({ configPath, authPath, adminPort: 0, runDir: join(dir, 'run'), ...(publicDir ? { publicDir } : {}), ...(optionLimits ? { rateLimits: optionLimits } : {}), reload });
+  const admin = await createAdmin({ configPath, authPath, adminPort: 0, publicOrigin: 'https://admin.example', runDir: join(dir, 'run'), ...(publicDir ? { publicDir } : {}), ...(optionLimits ? { rateLimits: optionLimits } : {}), reload });
   await new Promise(resolve => admin.listen(0, '127.0.0.1', resolve));
   const listeners = [admin];
   t.after(async () => {
@@ -69,10 +69,10 @@ function assertLimited(response) {
 
 test('failed logins and login RPM are scoped to socket peer, not spoofed XFF', async t => {
   const f = await fixture(t, { limits: { admin: { loginRpm: 2 } } });
-  for (let i = 0; i < 2; i++) assert.equal((await f.request('/api/auth/login', { method: 'POST', body: { password: 'incorrect-password' }, peer: '127.0.0.2', headers: { 'x-forwarded-for': '203.0.113.' + i } })).status, 401);
-  assertLimited(await f.request('/api/auth/login', { method: 'POST', body: { password: PASSWORD }, peer: '127.0.0.2', headers: { 'x-forwarded-for': '127.0.0.3' } }));
+  for (let i = 0; i < 2; i++) assert.equal((await f.request('/api/auth/login', { method: 'POST', body: { password: 'incorrect-password' }, peer: '127.0.0.1', headers: { host: 'admin.example', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.' + i } })).status, 401);
+  assertLimited(await f.request('/api/auth/login', { method: 'POST', body: { password: PASSWORD }, peer: '127.0.0.1', headers: { host: 'admin.example', 'x-forwarded-proto': 'https', 'x-forwarded-for': '127.0.0.3' } }));
   await f.login('127.0.0.3');
-  assertLimited(await f.request('/api/auth/login', { method: 'POST', body: { password: PASSWORD }, peer: '127.0.0.2' }));
+  assertLimited(await f.request('/api/auth/login', { method: 'POST', body: { password: PASSWORD }, peer: '127.0.0.1' }));
 });
 
 test('global login slot is reserved before asynchronous KDF and denied attempts consume no peer RPM', async t => {
@@ -106,10 +106,10 @@ test('default admin budgets accept a thirty-request static first-paint burst', a
 
 test('admin static and API share per-peer RPM while healthz is exempt', async t => {
   const f = await fixture(t, { limits: { admin: { rpm: 0, perIpRpm: 2 } } });
-  assert.equal((await f.request('/assets/app.js', { peer: '127.0.0.2' })).status, 200);
-  assert.equal((await f.request('/api/auth/status', { peer: '127.0.0.2' })).status, 200);
-  assertLimited(await f.request('/', { peer: '127.0.0.2', headers: { 'x-forwarded-for': '127.0.0.3' } }));
-  assert.equal((await f.request('/healthz', { peer: '127.0.0.2' })).status, 200);
+  assert.equal((await f.request('/assets/app.js', { peer: '127.0.0.1' })).status, 200);
+  assert.equal((await f.request('/api/auth/status', { peer: '127.0.0.1' })).status, 200);
+  assertLimited(await f.request('/', { peer: '127.0.0.1', headers: { host: 'admin.example', 'x-forwarded-proto': 'https', 'x-forwarded-for': '127.0.0.3' } }));
+  assert.equal((await f.request('/healthz', { peer: '127.0.0.1' })).status, 200);
   assert.equal((await f.request('/', { peer: '127.0.0.3' })).status, 200);
 });
 
@@ -290,9 +290,9 @@ test('per-peer concurrent admission is independent across real socket sources', 
   const original = AdminAuth.prototype.status;
   let first = true;
   t.mock.method(AdminAuth.prototype, 'status', async function () { if (first) { first = false; entered.resolve(); await finish.promise; } return await original.call(this); });
-  const pending = f.request('/api/auth/status', { peer: '127.0.0.2' }); await entered.promise;
+  const pending = f.request('/api/auth/status', { peer: '127.0.0.1' }); await entered.promise;
   try {
-    assertLimited(await f.request('/api/auth/status', { peer: '127.0.0.2', headers: { 'x-forwarded-for': '127.0.0.3' } }));
+    assertLimited(await f.request('/api/auth/status', { peer: '127.0.0.1', headers: { host: 'admin.example', 'x-forwarded-proto': 'https', 'x-forwarded-for': '127.0.0.3' } }));
     assert.equal((await f.request('/api/auth/status', { peer: '127.0.0.3' })).status, 200);
   } finally { finish.resolve(); }
   assert.equal((await pending).status, 200);
@@ -326,4 +326,219 @@ test('HTTP and HTTPS share admin RPM and login peer budgets', async t => {
   assert.equal((await f.request('/assets/app.js', { listener: secure, tls: true })).status, 200);
   assertLimited(await f.request('/'));
   assert.equal((await f.request('/healthz', { listener: secure, tls: true })).status, 200);
+});
+
+test('logout revokes the old cookie after general admission is exhausted and permits an idempotent retry', async t => {
+  const f = await fixture(t);
+  const anonymous = await f.request('/api/auth/status');
+  assert.equal(anonymous.json.authenticated, false);
+  assert.equal(Object.hasOwn(anonymous.json, 'passwordFile'), false);
+  assert.ok(!anonymous.text.includes(f.authPath));
+  await f.login();
+  const logout = headers => f.request('/api/auth/logout', { method: 'POST', headers });
+  assert.equal((await logout({ origin: 'https://other.invalid' })).status, 403);
+  assert.equal((await logout({ 'x-csrf-token': 'wrong' })).status, 403);
+  assert.equal((await f.request('/api/auth/status')).json.authenticated, true);
+  assert.equal((await f.request('/api/settings', { method: 'PATCH', body: { rateLimits: { admin: { rpm: 1 } } } })).status, 200);
+  assertLimited(await f.request('/api/auth/status'));
+  assertLimited(await logout({ 'x-csrf-token': 'wrong' }));
+  const revoked = await logout();
+  assert.equal(revoked.status, 200);
+  assert.match(revoked.headers['set-cookie'][0], /Max-Age=0/);
+  const retry = await logout(); // The client retained the old Cookie and CSRF.
+  assert.equal(retry.status, 200);
+  assert.match(retry.headers['set-cookie'][0], /Max-Age=0/);
+  await writeFile(f.configPath, JSON.stringify(f.config));
+  await f.refreshLimits();
+  assert.equal((await f.request('/api/auth/status')).json.authenticated, false);
+  assert.equal((await f.request('/api/state')).status, 401);
+});
+
+test('exhausting anonymous logout capacity leaves valid revocations available', async t => {
+  const f = await fixture(t);
+  await f.login();
+  const logout = headers => f.request('/api/auth/logout', { method: 'POST', headers });
+  for (let i = 0; i < 30; i++) assert.equal((await logout({ cookie: '' })).status, 200);
+  assertLimited(await logout({ cookie: '' }));
+  assert.equal((await logout()).status, 200);
+});
+
+test('password JSON uses narrow limits and invalid bodies consume the attempt budget before parsing', async t => {
+  const f = await fixture(t, { limits: { admin: { loginRpm: 2 } } });
+  const verify = t.mock.method(AdminAuth.prototype, 'verify', async () => true);
+  const login = body => f.request('/api/auth/login', { method: 'POST', body });
+  assert.equal((await login({ password: PASSWORD, unused: 1 })).status, 400);
+  const oversized = { password: 'a'.repeat(7 * 1024) };
+  assert.equal((await login(oversized)).status, 413);
+  assertLimited(await login(oversized));
+  assert.equal(verify.mock.callCount(), 0);
+});
+
+test('setup and change accept fully JSON-escaped 1024-code-unit passwords within their distinct limits', async t => {
+  const f = await fixture(t);
+  const auth = new AdminAuth(f.authPath);
+  await auth.remove();
+  const anon = await f.request('/api/auth/status');
+  assert.equal(anon.json.configured, false);
+  assert.ok(!anon.text.includes(f.authPath));
+  assert.equal((await f.request('/api/auth/setup', { method: 'POST', body: { password: 'a'.repeat(7 * 1024) } })).status, 413);
+  const post = (path, body, headers = {}) => fetch('http://127.0.0.1:' + f.admin.address().port + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body,
+  });
+  const escaped = '\\u0061'.repeat(1024);
+  const setup = await post('/api/auth/setup', '{"password":"' + escaped + '"}');
+  assert.equal(setup.status, 200);
+  const headers = { cookie: setup.headers.get('set-cookie').split(';')[0], 'x-csrf-token': (await setup.json()).csrfToken };
+  assert.equal((await post('/api/auth/password', JSON.stringify({ newPassword: 'a'.repeat(13 * 1024) }), headers)).status, 413);
+  const changed = await post('/api/auth/password', '{"currentPassword":"' + escaped + '","newPassword":"' + '\\u0062'.repeat(1024) + '"}', headers);
+  assert.equal(changed.status, 200);
+  assert.equal(await auth.verify('b'.repeat(1024)), true);
+});
+
+test('a concurrent CLI reset after old-password verification supersedes an in-flight web change', async t => {
+  const f = await fixture(t);
+  await f.login();
+  const replacement = 'synthetic-cli-reset-password', pending = 'synthetic-pending-web-password';
+  const original = AdminAuth.prototype.verify;
+  t.mock.method(AdminAuth.prototype, 'verify', async function (candidate) {
+    const valid = await original.call(this, candidate);
+    assert.equal(valid, true);
+    execFileSync(process.execPath, ['scripts/admin-password.mjs', '--auth', f.authPath], {
+      input: replacement + '\n' + replacement + '\n', stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    return valid;
+  });
+  const changed = await f.request('/api/auth/password', { method: 'POST', body: { currentPassword: PASSWORD, newPassword: pending } });
+  assert.equal(changed.status, 409);
+  assert.equal(changed.headers['set-cookie'], undefined);
+  const auth = new AdminAuth(f.authPath);
+  assert.equal(await original.call(auth, replacement), true);
+  assert.equal(await original.call(auth, pending), false);
+  assert.equal((await f.request('/api/auth/status')).json.authenticated, false);
+});
+
+test('shareable exports mask credential copies and historical env-ref backups remain safe after rotation and removal', async t => {
+  const variable = 'AMERGE_TEST_SHAREABLE_MODEL_ROUTE';
+  const envSecret = 'synthetic-env-route/key';
+  const previous = process.env[variable];
+  process.env[variable] = envSecret;
+  t.after(() => { if (previous === undefined) delete process.env[variable]; else process.env[variable] = previous; });
+  const historical = 'synthetic-backup/key';
+  const escaped = 'synthetic-backup\\u002fkey';
+  const unknown = 'private-extension-value';
+  const f = await fixture(t, { configure(config) {
+    config.extension = unknown;
+    const group = config.groups[0], model = group.models[0];
+    group.upstreamApiKey = historical;
+    group.id = 'group-' + envSecret;
+    group.name = 'provider-' + envSecret;
+    group.virtualKeyMeta = { 'd00df00df00dfeed': { label: envSecret } };
+    group.note = 'previous=' + escaped;
+    group.routes.chat.auth = 'bearer';
+    group.routes.chat.baseURL += '/' + encodeURIComponent(envSecret);
+    model.id = envSecret;
+    model.supportedProtocols = ['chat'];
+    group.routes.chat.upstreamApiKey = { env: variable, extension: unknown };
+    model.input = ['text', encodeURIComponent(envSecret), { unreviewed: unknown }];
+    model.sourceMetadata = [{ system: 'DSH', provider: historical, sectionLine: 72,
+      declaration: { apiKey: historical, extension: unknown }, provenance: { contextWindow: 'explicit', extension: unknown } }];
+    model.defaults = { chat: { temperature: 0.3, extra: unknown } };
+  } });
+  await f.login();
+  const post = (path, body) => f.request(path, { method: 'POST', body });
+  const validate = config => {
+    const group = config.groups[0], model = group.models[0];
+    assert.equal(group.upstreamApiKey, '__REDACTED__');
+    assert.deepEqual(group.routes.chat.upstreamApiKey, { env: variable });
+    assert.equal(group.note, 'previous=[REDACTED]');
+    assert.deepEqual(model.sourceMetadata, [{ system: 'DSH', provider: '[REDACTED]', sectionLine: 72, provenance: { contextWindow: 'explicit' } }]);
+    assert.deepEqual(model.input, ['text', '[REDACTED]']);
+    assert.deepEqual(model.defaults, { chat: { temperature: 0.3 } });
+    for (const secret of [historical, escaped, envSecret, encodeURIComponent(envSecret), unknown, 'mr-security-client']) {
+      assert.ok(!JSON.stringify(config).includes(secret));
+    }
+  };
+  const shared = await f.request('/api/config/export?download=1');
+  assert.equal(shared.status, 200); validate(shared.json);
+  const wrapped = await post('/api/config/export', { mode: 'redacted', password: PASSWORD });
+  assert.equal(wrapped.status, 200); validate(wrapped.json.config);
+  const created = await post('/api/backups', { label: 'historical' });
+  assert.equal(created.status, 200);
+  const replacement = structuredClone(f.config);
+  replacement.groups[0].upstreamApiKey = 'rotated-synthetic-key';
+  assert.equal((await post('/api/config/import', { config: replacement })).status, 200);
+  const backupPath = '/api/backups/' + created.json.name;
+  const rotated = 'rotated-environment-value';
+  for (const value of [rotated, undefined]) {
+    if (value === undefined) delete process.env[variable];
+    else process.env[variable] = value;
+    const downloaded = await f.request(backupPath + '/download');
+    assert.equal(downloaded.status, 200);
+    for (const secret of [envSecret, encodeURIComponent(envSecret), variable, rotated, escaped, historical,
+      unknown, 'd00df00df00dfeed', 'mr-security-client']) assert.ok(!downloaded.text.includes(secret));
+    const group = downloaded.json.groups[0], model = group.models[0];
+    for (const hidden of [group.id, group.name, group.note, group.upstreamApiKey, group.routes.chat.baseURL,
+      group.routes.chat.upstreamApiKey, model.id, model.sourceMetadata[0].provider]) assert.equal(hidden, '__REDACTED__');
+    assert.equal(group.routes.chat.auth, 'bearer');
+    assert.deepEqual(group.virtualKeyMeta, { 1: { label: '__REDACTED__' } });
+    assert.deepEqual(model.input, ['text', '__REDACTED__']);
+    assert.deepEqual(model.supportedProtocols, ['chat']);
+    assert.equal(model.sourceMetadata[0].sectionLine, 72);
+    assert.deepEqual(model.defaults, { chat: { temperature: 0.3 } });
+  }
+  assert.deepEqual(JSON.parse(await readFile(join(f.admin.adminBackupDir, created.json.name), 'utf8')), f.config);
+  process.env[variable] = rotated;
+  assert.equal((await post(backupPath + '/restore', {})).status, 200);
+  const restored = await post('/api/config/export', { mode: 'raw', password: PASSWORD });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.json.config, f.config);
+});
+
+test('a pending login body uses peer attempts while leaving password verification available', async t => {
+  const f = await fixture(t, { limits: { admin: { loginRpm: 1, loginMaxConcurrent: 1 } } });
+  const reading = deferred();
+  f.admin.prependListener('request', req => {
+    if (req.headers['x-test-slow-body'] !== '1') return;
+    const iterate = req[Symbol.asyncIterator];
+    req[Symbol.asyncIterator] = function () { reading.resolve(); return iterate.call(this); };
+  });
+  const client = http.request({
+    hostname: '127.0.0.1', port: f.admin.address().port, method: 'POST', path: '/api/auth/login',
+    headers: { 'content-type': 'application/json', 'x-test-slow-body': '1' },
+  });
+  const completed = once(client, 'response');
+  client.write('{"password":');
+  try {
+    await reading.promise;
+    assertLimited(await f.request('/api/auth/login', { method: 'POST', body: { password: PASSWORD } }));
+    await f.login('127.0.0.3');
+  } finally {
+    client.end(JSON.stringify(PASSWORD) + '}');
+    const [response] = await completed;
+    response.resume();
+    assert.equal(response.statusCode, 200);
+  }
+});
+
+test('inline-only historical backup downloads preserve shareable text and filter the backup’s own keys', async t => {
+  const historical = 'synthetic-retired/key';
+  const f = await fixture(t, { configure(config) {
+    config.groups[0].upstreamApiKey = historical;
+    config.groups[0].note = 'was ' + encodeURIComponent(historical);
+    config.groups[0].models[0].sourceMetadata = [{ provider: 'Test source', declaration: { value: historical } }];
+  } });
+  await f.login();
+  const post = (path, body) => f.request(path, { method: 'POST', body });
+  const created = await post('/api/backups', { label: 'inline-only' });
+  assert.equal(created.status, 200);
+  const updated = structuredClone(f.config);
+  updated.groups[0].upstreamApiKey = 'updated-inline-key';
+  assert.equal((await post('/api/config/import', { config: updated })).status, 200);
+  const downloaded = await f.request('/api/backups/' + created.json.name + '/download');
+  assert.equal(downloaded.status, 200);
+  const group = downloaded.json.groups[0];
+  assert.equal(group.id, 'security');
+  assert.equal(group.upstreamApiKey, '__REDACTED__');
+  assert.equal(group.note, 'was [REDACTED]');
+  assert.deepEqual(group.models[0].sourceMetadata, [{ provider: 'Test source' }]);
 });

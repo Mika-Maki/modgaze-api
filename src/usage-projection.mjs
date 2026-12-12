@@ -1,5 +1,6 @@
 import { Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { terminalChatUsage } from './usage-policy.mjs';
 
 const counters = ['input_tokens', 'prompt_tokens', 'output_tokens', 'completion_tokens', 'total_tokens',
   'cache_read_input_tokens', 'cache_creation_input_tokens', 'input_tokens_details.cached_tokens',
@@ -105,20 +106,35 @@ function projection() {
   } };
 }
 
-export function createUsageProjection(contentType, onDocument) {
+export function createUsageProjection(contentType, onDocument, onTerminalChatUsage) {
   const type = String(contentType ?? '').split(';')[0].trim().toLowerCase();
   const sse = type === 'text/event-stream', json = /^application\/(?:[a-z0-9.+-]+\+)?json$/.test(type);
   const decoder = new StringDecoder('utf8');
   let doc = projection(), prefix = '', mode = 'prefix', afterCR = false, initial = true;
-  function settle() { const value = doc.finish(); if (value) onDocument(value); doc = projection(); }
+  let hasData = false, sentinel = '', finalUsage, sawDone = false, dataAfterDone = false;
+  function settle() {
+    const value = doc.finish();
+    if (value) onDocument(value);
+    if (onTerminalChatUsage && (hasData || json)) {
+      if (sawDone) dataAfterDone = true;
+      if (sse && sentinel?.trim() === '[DONE]') sawDone = true;
+      else finalUsage = terminalChatUsage(value);
+    }
+    doc = projection(); hasData = false; sentinel = '';
+  }
+  function data(text) {
+    doc.feed(text); hasData = true;
+    // Keep only enough text to identify the SSE completion marker.
+    if (onTerminalChatUsage && sentinel !== null) sentinel = sentinel.length + text.length <= 64 ? sentinel + text : null;
+  }
   function fragment(part) {
     let i = 0;
     while (i < part.length && mode === 'prefix') { prefix += part[i++]; if (prefix === 'data:') mode = 'data'; else if (!'data:'.startsWith(prefix)) mode = 'skip'; }
-    if (mode === 'data') doc.feed(part.slice(i));
+    if (mode === 'data') data(part.slice(i));
   }
   function line() {
     if (mode === 'prefix' && !prefix) settle();
-    else if (mode === 'data' || prefix === 'data') doc.feed('\n');
+    else if (mode === 'data' || prefix === 'data') data('\n');
     mode = 'prefix'; prefix = '';
   }
   function observe(text) {
@@ -134,6 +150,14 @@ export function createUsageProjection(contentType, onDocument) {
   }
   return new Transform({
     transform(chunk, _, callback) { try { observe(decoder.write(chunk)); callback(null, chunk); } catch (error) { callback(error); } },
-    flush(callback) { try { observe(decoder.end()); if (sse) line(); settle(); callback(); } catch (error) { callback(error); } },
+    flush(callback) {
+      try {
+        observe(decoder.end());
+        if (sse) line();
+        settle();
+        if (finalUsage && (json || (sawDone && !dataAfterDone))) onTerminalChatUsage(finalUsage);
+        callback();
+      } catch (error) { callback(error); }
+    },
   });
 }

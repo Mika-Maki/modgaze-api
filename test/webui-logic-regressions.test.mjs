@@ -26,7 +26,7 @@ test('setup, password change and login preserve the same leading and trailing wh
   const auth = new AdminAuth(join(dir, 'auth.json'));
   let password = '  synthetic password  ', entered = 0;
   const error = { textContent: '', classList: classes() };
-  const form = { dataset: { form: 'auth-setup' }, reset() {}, querySelector: selector => selector === '.form-error' ? error : null };
+  const form = { dataset: { form: 'auth-setup' }, isConnected: true, reset() {}, remove() {}, querySelector: selector => selector === '.form-error' ? error : null };
   const forms = await browserModule('forms.js', {
     app: {}, FormData: class { get() { return password; } }, toast() {},
     api: async (path, { body }) => {

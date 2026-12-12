@@ -3,16 +3,42 @@ import { startPolling, stopPolling, loadState } from "./data.js";
 import { standDownCrt, primeCrt } from "./crt.js";
 import { stopEye } from "./eye.js";
 
+const pendingKey = 'modgaze-logout-pending';
+let logoutPending = globalThis.history?.state?.[pendingKey] === true;
+try { logoutPending ||= localStorage.getItem(pendingKey) === '1'; } catch {}
+let authGeneration = 0;
+let logoutRequest = null;
+
+function markLogout(pending) {
+  logoutPending = pending;
+  try {
+    if (pending) localStorage.setItem(pendingKey, '1');
+    else localStorage.removeItem(pendingKey);
+    if (!globalThis.history?.state?.[pendingKey]) return;
+  } catch {}
+  // Retain the intent across reloads when the browser restricts Web Storage.
+  try { history.replaceState({ ...history.state, [pendingKey]: pending }, ''); } catch {}
+}
+
 function showAuth(mode = 'login', options = {}) {
+  authGeneration++;
+  app.auth = null;
   app.authenticated = false;
   app.csrf = null;
   closeModal();
   app.data = null;
   app.stats = null;
   app.pendingImport = null;
+  app.tokenBackups = null;
+  app.tokenBackupsSession = null;
+  app.backupErrors = null;
+  app.search = '';
+  app.keySearch = '';
   app.reveals.clear();
   // Hidden DOM can still contain revealed credentials and password fields.
   stopEye();
+  const notifications = $('#toast-root');
+  if (notifications) notifications.replaceChildren();
   const view = $('#view');
   if (view) view.innerHTML = '';
   stopPolling();
@@ -22,10 +48,16 @@ function showAuth(mode = 'login', options = {}) {
   auth.classList.add('is-powered');
   auth.classList.remove('hidden');
   const card = $('#auth-card');
+  card.querySelector('form')?.reset?.();
   const resetHint = $('#auth-reset-hint');
   // The reset command stays folded away until the operator asks for it.
   resetHint.classList.add('hidden');
-  if (mode === 'setup') {
+  if (logoutPending) {
+    card.innerHTML = `
+      <h2 class="auth-title">退出状态待确认</h2>
+      <p class="auth-sub" role="status">${esc(options.message || '正在确认服务器会话状态。')}</p>
+      <button class="btn auth-submit" data-action="logout">${icon('refresh')} 重试退出</button>`;
+  } else if (mode === 'setup') {
     card.innerHTML = `
       <div class="auth-kicker"><i></i>FIRST-RUN SETUP</div>
       <h2 class="auth-title">初始化控制台</h2>
@@ -82,7 +114,7 @@ function showAuth(mode = 'login', options = {}) {
             <button class="icon-btn" type="button" data-action="toggle-password" data-target="auth-password" aria-label="显示密码">${icon('eye')}</button>
           </div>
         </div>
-        <div class="form-error" role="alert"></div>
+        <div class="form-error${options.loginError ? ' show' : ''}" role="alert">${esc(options.loginError || '')}</div>
         <button class="btn auth-submit" type="submit">${icon('key')} 登录</button>
         <div class="auth-meta"><span>本地会话 · 12 小时绝对过期</span><button type="button" data-action="show-reset-help">忘记密码？</button></div>
       </form>`;
@@ -95,32 +127,87 @@ function showAuth(mode = 'login', options = {}) {
 }
 function sessionExpired() {
   if (!app.authenticated) return;
-  app.authenticated = false;
-  app.csrf = null;
-  stopPolling();
-  $('#app').classList.add('hidden');
   showAuth('login');
   toast('登录状态已失效，请重新登录', 'info');
 }
+async function revokeSession(csrfToken) {
+  let message = '请重试退出，以确认服务器会话状态。';
+  try {
+    let status;
+    if (!csrfToken) {
+      status = await api('/api/auth/status', { csrf: false });
+      csrfToken = status.csrfToken;
+    }
+    if (csrfToken) {
+      try { await api('/api/auth/logout', { method: 'POST', body: {}, csrfToken }); }
+      catch (error) {
+        if (error.status === 429) message = '请求较频繁，请在 ' + (error.retryAfter ?? 4) + ' 秒后重试退出。';
+      }
+      // A lost response can mean either a live session or a completed revocation.
+      status = await api('/api/auth/status', { csrf: false });
+    }
+    if (status?.authenticated === false && !status.error) {
+      markLogout(false);
+      showAuth(status.configured === false ? 'setup' : 'login');
+      toast('已退出登录', 'info');
+      return;
+    }
+  } catch (error) {
+    message = error.status === 429 ? '状态查询受限，请在 ' + (error.retryAfter ?? 4) + ' 秒后重试退出。' : '暂时无法确认服务器会话，请在连接恢复后重试退出。';
+  }
+  showAuth('login', { message });
+}
+
+function logout() {
+  if (logoutRequest) return logoutRequest;
+  const csrfToken = app.csrf;
+  markLogout(true);
+  showAuth();
+  logoutRequest = revokeSession(csrfToken).finally(() => { logoutRequest = null; });
+  return logoutRequest;
+}
+
+globalThis.addEventListener?.('online', () => { if (logoutPending) void logout(); });
+globalThis.addEventListener?.('storage', event => {
+  if (event.key !== pendingKey) return;
+  if (event.newValue === '1') {
+    logoutPending = true;
+    showAuth();
+  } else if (logoutPending && !logoutRequest) {
+    logoutPending = false;
+    showAuth();
+  }
+});
+
 async function bootAuth() {
+  if (logoutPending) return logout();
+  const generation = ++authGeneration;
   $('#auth-screen')?.classList.remove('is-powered');
   try {
     const status = await api('/api/auth/status', { csrf: false });
+    if (generation !== authGeneration) return;
     app.auth = status;
     if (status.error) { showAuth('login', { broken: true, message: status.error }); return; }
     if (!status.configured) { showAuth('setup'); return; }
-    if (status.authenticated) { app.csrf = status.csrfToken; await enterApp(); }
+    if (status.authenticated) { app.csrf = status.csrfToken; await enterApp({ generation }); }
     else { showAuth('login'); }
   } catch (error) {
-    showAuth('login', { network: true, message: error.message });
+    if (generation === authGeneration) showAuth('login', { network: true, message: error.message });
   }
 }
-async function enterApp({ verifySession = false } = {}) {
+async function enterApp({ verifySession = false, generation = ++authGeneration } = {}) {
+  if (logoutPending || generation !== authGeneration) return;
   if (verifySession) {
     // A 200 login response only proves the password was accepted. Confirm that
     // the browser/proxy actually returned the HttpOnly session cookie before
     // showing the app or starting requests that would immediately return 401.
-    const status = await api('/api/auth/status', { csrf: false });
+    let status;
+    try { status = await api('/api/auth/status', { csrf: false }); }
+    catch (error) {
+      if (generation !== authGeneration) return;
+      throw error;
+    }
+    if (generation !== authGeneration) return;
     if (!status?.authenticated) {
       app.csrf = null;
       const error = new Error('登录 Cookie 未能保存或随请求返回。请允许本站使用 Cookie，并检查浏览器或代理的 Cookie 过滤，重新加载后再登录。');
@@ -130,12 +217,20 @@ async function enterApp({ verifySession = false } = {}) {
     app.auth = status;
     app.csrf = status.csrfToken;
   }
+  const card = $('#auth-card');
+  if (card) {
+    card.querySelector('form')?.reset();
+    card.replaceChildren();
+  }
   app.authenticated = true;
   $('#auth-screen').classList.add('hidden');
   $('#auth-screen').classList.remove('is-powered');
   primeCrt({ newLogin: verifySession });
   $('#app').classList.remove('hidden');
   startPolling();
-  await loadState();
+  try { await loadState(); }
+  catch (error) {
+    if (generation === authGeneration) throw error;
+  }
 }
-export { showAuth, sessionExpired, bootAuth, enterApp };
+export { showAuth, sessionExpired, bootAuth, enterApp, logout };

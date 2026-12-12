@@ -14,6 +14,9 @@ function normalize(raw, defaults, label) {
   }
   return result;
 }
+export function normalizeIngressLimits(raw) {
+  return normalize(raw, { maxConcurrent: 0, rpm: 0, perIpMaxConcurrent: 0, perIpRpm: 0 }, 'ingressLimits');
+}
 export function normalizeGroupRateLimits(raw) {
   return normalize(raw, { maxConcurrent: 0, rpm: 0 }, 'group.rateLimits');
 }

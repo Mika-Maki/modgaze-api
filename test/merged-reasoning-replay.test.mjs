@@ -151,3 +151,29 @@ for(const protocol of Object.keys(paths))test('Key failover migrates '+protocol+
   assert.equal(third.status,200,third.wire);assert.notEqual(originC,originB);
   const again=await f.post(history);assert.equal(again.status,200,again.wire);assert.equal(f.calls.at(-1).origin,originC);
 });
+
+for (const protocol of Object.keys(paths)) test(protocol + ' cumulative replay enforces the final UTF-8 byte limit before forwarding', async t => {
+  const f = await fixture(t, {protocol});
+  const first = await f.post();
+  const next = continuation(protocol, first.doc);
+  const field = protocol === 'responses' ? 'input' : 'messages';
+  next[field] = [...next[field], ...next[field]];
+  const model = f.raw.groups[0].models[0];
+  model.systemPrompt = '预算 \u2603';
+  model.defaults = { [protocol]:{temperature:0.2} };
+  f.router.reload(f.raw);
+  assert.equal((await f.post(next)).status, 200);
+  const expected = f.calls.at(-1).body;
+  const bytes = Buffer.byteLength(JSON.stringify(expected));
+  f.raw.maxBodyBytes = bytes - 1;
+  f.router.reload(f.raw);
+  const calls = f.calls.length;
+  const refused = await f.post(next, {'idempotency-key':'budget'});
+  assert.equal(refused.status, 413);
+  assert.equal(refused.doc.error.type, 'request_expansion_limit');
+  assert.equal(f.calls.length, calls);
+  f.raw.maxBodyBytes = bytes;
+  f.router.reload(f.raw);
+  assert.equal((await f.post(next, {'idempotency-key':'budget'})).status, 200);
+  assert.deepEqual(f.calls.at(-1).body, expected);
+});

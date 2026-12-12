@@ -93,7 +93,8 @@ NODE_EXTRA_CA_CERTS=/path/to/modgaze-api/config/tls/ca.crt node your-client.mjs
 - TLS 会话 Cookie 独立于 HTTP，带 `Secure`、`HttpOnly`、`SameSite=Strict`，不能在 HTTP 端口重放。
 - HTTPS 请求的 Origin 必须与当前 Host 完全匹配，CSRF 校验保留。
 - 使用自定义域名时，把无协议、无端口的域名填入 `adminHttps.allowedHosts`，并确保证书覆盖该域名。
-- HTTP 管理端口 8788 的监听地址由 `adminHost` 控制；自定义域名可通过 `adminAllowedHosts` 放行，IP 访问自动允许当前连接的本机地址。
+- HTTP 管理端口 8788 仅接受本机回环控制台，或已配置 `adminPublicOrigin` 的本机 HTTPS 终止代理；公开代理必须覆盖 `X-Forwarded-Proto` 为实际协议。远程管理使用 HTTPS，单独放行 Host 不会放行远程明文请求。
+- Cloudflare Tunnel 可配置 `adminTrustedProxy: { "header": "cf-connecting-ip", "addresses": ["127.0.0.1", "::1"] }`，使不同访客使用独立的请求和登录配额。仅通过来源校验的公开管理请求、来自明确可信地址的单个合法 IP 会被采用；默认按 socket 对端计数。配置变更需要重启。
 
 ## 6. 使用正式证书
 

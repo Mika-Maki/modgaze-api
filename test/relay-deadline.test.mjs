@@ -18,7 +18,7 @@ async function listen(t, server) {
   return 'http://127.0.0.1:' + server.address().port;
 }
 
-async function fixture(t, check, requestTimeoutMs) {
+async function fixture(t, check, requestTimeoutMs, finishChatStream) {
   const baseURL = await listen(t, http.createServer((req, res) => { req.resume(); res.end('{}'); }));
   const dispatch = t.mock.method(http, 'request'); // fetch uses a separate downstream transport.
   const config = { requestTimeoutMs, rateLimits: { api: { maxConcurrent: 1 } }, groups: [{
@@ -26,9 +26,9 @@ async function fixture(t, check, requestTimeoutMs) {
     virtualKeyMeta: { [createHash('sha256').update(key).digest('hex').slice(0, 16)]: { tokenLimits: { totalTokens: 1 } } },
     models: [{ id: 'm' }], routes: { chat: { baseURL } },
   }] };
-  const base = await listen(t, createRouter(config, { tokenUsageStore: { check } }));
-  return { base, dispatch, post: () => fetch(base + '/v1/chat/completions', {
-    method: 'POST', headers, body: JSON.stringify({ model: 'm' }), signal: AbortSignal.timeout(5000),
+  const base = await listen(t, createRouter(config, { tokenUsageStore: { check, finishChatStream } }));
+  return { base, dispatch, post: (body = {}) => fetch(base + '/v1/chat/completions', {
+    method: 'POST', headers, body: JSON.stringify({ model: 'm', ...body }), signal: AbortSignal.timeout(5000),
   }) };
 }
 
@@ -47,6 +47,25 @@ test('a pending quota check times out and releases admission before the check se
   allow();
   await tick();
   assert.equal(f.dispatch.mock.callCount(), 0, 'late quota success cannot dispatch');
+});
+
+test('metered Chat admission settling after the local deadline releases the unsent request', async t => {
+  let release, admitted;
+  const finished = [];
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const f = await fixture(t, (_key, _limits, _billing, _currency, row) => {
+    admitted = row;
+    return pending;
+  }, 200, result => finished.push(result));
+  const response = await f.post({stream:true});
+  assert.equal(response.status, 504);
+  await response.text();
+  assert.deepEqual(finished, []);
+  release();
+  await tick();
+  assert.equal(f.dispatch.mock.callCount(), 0);
+  assert.deepEqual(finished, [{requestId:admitted.requestId, outcome:'rejected', usage:undefined}]);
 });
 
 test('a quota success in the same event-loop turn as deadline exhaustion cannot dispatch', async t => {

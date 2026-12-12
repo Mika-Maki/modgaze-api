@@ -250,11 +250,11 @@ function parseEditableJson(text, label = '配置', field) {
     throw error;
   }
 }
-async function api(path, { method = 'GET', body, csrf = true, signal } = {}) {
+async function api(path, { method = 'GET', body, csrf = true, csrfToken = app.csrf, signal } = {}) {
   const session = app.csrf;
   const headers = { accept: 'application/json' };
   if (body !== undefined) headers['content-type'] = 'application/json';
-  if (csrf && method !== 'GET' && app.csrf) headers['x-csrf-token'] = app.csrf;
+  if (csrf && method !== 'GET' && csrfToken) headers['x-csrf-token'] = csrfToken;
   let response;
   try {
     response = await fetch(path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });

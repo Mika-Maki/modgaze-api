@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { join, parse, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isUsageLimited } from './usage-policy.mjs';
 import { createTokenBackups } from './token-backups.mjs';
 import { chargeNanos, normalizeBillingLimits, normalizePricing } from './billing.mjs';
 
@@ -32,6 +33,35 @@ export function normalizeTokenLimits(raw = {}) {
     if (!LIMIT_FIELDS.includes(field)) throw new TypeError(`Unknown tokenLimits field: ${field}`);
   }
   return Object.fromEntries(LIMIT_FIELDS.map(field => [field, raw[field] === undefined ? 0 : integer(raw[field], `tokenLimits.${field}`)]));
+}
+
+function quotaError(snapshot, limits, billingLimits, currency, time, tokenLimited, pendingResponse) {
+  // Idempotency headers never authorize a quota exception: upstreams may
+  // ignore them. Every generation must pass both balances and settlement.
+  for (const field of LIMIT_FIELDS) {
+    const used = field === 'dayTokens' ? snapshot.today.totalTokens : snapshot.total[field];
+    if (limits[field] > 0 && used >= limits[field]) {
+      const error = Object.assign(new Error(`Token quota exceeded: ${field}`), {
+        status: 429, statusCode: 429, type: 'token_quota_exceeded', code: 'token_quota_exceeded', field,
+      });
+      if (field === 'dayTokens') {
+        const tomorrow = new Date(time);
+        tomorrow.setHours(24, 0, 0, 0);
+        error.retryAfter = Math.max(1, Math.ceil((tomorrow.getTime() - Number(new Date(time))) / 1000));
+      }
+      return error;
+    }
+  }
+  if ((currency === 'USD' || currency === 'CNY') && billingLimits?.[currency] > 0 && snapshot.billing.total[currency] >= billingLimits[currency]) {
+    return Object.assign(new Error('Billing quota exceeded: ' + currency), {
+      status: 429, statusCode: 429, type: 'billing_quota_exceeded', code: 'billing_quota_exceeded', currency,
+    });
+  }
+  if (pendingResponse && (tokenLimited || billingLimits?.[currency] > 0)) {
+    return Object.assign(new Error('A background response is awaiting usage settlement; retrieve its terminal result or cancel it while the response is accessible. If it is unavailable, ask the administrator to review usage before adjusting the quota or replacing the key'), {
+      status: 429, statusCode: 429, type: 'response_settlement_pending', code: 'response_settlement_pending',
+    });
+  }
 }
 
 function keyIdentity(keyId) {
@@ -173,7 +203,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
             CREATE TABLE measured_requests (digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32)) WITHOUT ROWID;
             PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=1;
           `);
-        } else if (![1, 2, 3].includes(version) || application !== APPLICATION_ID) {
+        } else if (![1, 2, 3, 4].includes(version) || application !== APPLICATION_ID) {
           throw new Error('Unsupported token ledger schema');
         }
         // Separate counters preserve legacy token rows and never reprice history.
@@ -196,6 +226,15 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
           ) WITHOUT ROWID;
           CREATE INDEX response_usage_pending ON response_usage(key_id,currency) WHERE pending=1;
           PRAGMA user_version=3;
+        `);
+        if (version < 4) db.exec(`
+          CREATE TABLE IF NOT EXISTS chat_stream_pending (
+            request_id TEXT PRIMARY KEY NOT NULL, key_id TEXT NOT NULL, group_identity TEXT,
+            pricing TEXT NOT NULL, currency TEXT, admit_day TEXT NOT NULL, admitted_at TEXT NOT NULL, require_cached INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('in_flight','interrupted','missing_usage'))
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS chat_pending_owner ON chat_stream_pending(key_id,currency);
+          PRAGMA user_version=4;
         `);
         db.exec('CREATE TABLE IF NOT EXISTS backup_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID');
         db.exec('COMMIT');
@@ -223,11 +262,16 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
   function readSnapshot(db, keyId, time) {
     const day = localDay(time);
     const select = db.prepare(SELECT_TOTALS);
-    db.exec('BEGIN');
+    const result = balances(select.get(keyId ?? '', ''), select.get(keyId ?? '', day));
+    return { day, date: day, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...result };
+  }
+
+  function transaction(db, begin, work) {
+    db.exec(begin);
     try {
-      const result = balances(select.get(keyId ?? '', ''), select.get(keyId ?? '', day));
+      const result = work();
       db.exec('COMMIT');
-      return { day, date: day, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...result };
+      return result;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
@@ -247,6 +291,19 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       if (bill) bill.run(identity, period, usd, cny);
       if (refund && refund.run(usd, cny, identity, period).changes !== 1) throw new Error('Missing original response charge');
     }
+  }
+
+  function backupOnWrite(db) {
+    // Activity-driven: no timer or file scan while idle. A failed backup
+    // never rolls back committed usage, and the next write retries it.
+    try {
+      const backupDay = localDay(now());
+      const previous = db.prepare('SELECT value FROM backup_state WHERE name=?').get('automatic_day');
+      if (previous?.value !== backupDay) {
+        backups.create(db, 'auto');
+        db.prepare('INSERT INTO backup_state(name,value) VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value').run('automatic_day', backupDay);
+      }
+    } catch { try { onBackupError(); } catch {} }
   }
 
   return {
@@ -317,18 +374,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
             }
           }
           db.exec('COMMIT');
-          if (inserted) {
-            // Activity-driven: no timer or file scan while idle. A failed backup
-            // never rolls back committed usage, and the next write retries it.
-            try {
-              const backupDay = localDay(now());
-              const previous = db.prepare('SELECT value FROM backup_state WHERE name=?').get('automatic_day');
-              if (previous?.value !== backupDay) {
-                backups.create(db, 'auto');
-                db.prepare('INSERT INTO backup_state(name,value) VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value').run('automatic_day', backupDay);
-              }
-            } catch { try { onBackupError(); } catch {} }
-          }
+          if (inserted) backupOnWrite(db);
           return { recorded: Boolean(inserted) };
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
@@ -337,7 +383,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       if (keyId !== undefined) keyIdentity(keyId);
       const time = now();
       localDay(time);
-      return enqueue(db => readSnapshot(db, keyId, time));
+      return enqueue(db => transaction(db, 'BEGIN', () => readSnapshot(db, keyId, time)));
     },
     // One read transaction for the whole groups page; unknown groups report
     // zeros instead of requiring a query each.
@@ -366,45 +412,74 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
     },
-    async check(keyId, rawLimits = {}, rawBillingLimits = {}, currency) {
+    async check(keyId, rawLimits = {}, rawBillingLimits = {}, currency, admission) {
       keyIdentity(keyId);
-      const limits = normalizeTokenLimits(rawLimits);
-      const billingLimits = normalizeBillingLimits(rawBillingLimits);
-      const time = now();
-      localDay(time);
+      const limits = normalizeTokenLimits(rawLimits), billingLimits = normalizeBillingLimits(rawBillingLimits);
       const tokenLimited = Object.values(limits).some(value => value > 0);
-      const { snapshot, pending } = await enqueue(db => ({
-        snapshot: readSnapshot(db, keyId, time),
-        pending: db.prepare('SELECT 1 FROM response_usage WHERE key_id=? AND pending=1 AND (?=1 OR currency=?) LIMIT 1')
-          .get(keyId, Number(tokenLimited), currency ?? null),
-      }));
-      // Idempotency headers never authorize a quota exception: upstreams may
-      // ignore them. Every generation must pass both balances and settlement.
-      for (const field of LIMIT_FIELDS) {
-        const used = field === 'dayTokens' ? snapshot.today.totalTokens : snapshot.total[field];
-        if (limits[field] > 0 && used >= limits[field]) {
-          const error = Object.assign(new Error(`Token quota exceeded: ${field}`), {
-            status: 429, statusCode: 429, type: 'token_quota_exceeded', code: 'token_quota_exceeded', field,
-          });
-          if (field === 'dayTokens') {
-            const tomorrow = new Date(time);
-            tomorrow.setHours(24, 0, 0, 0);
-            error.retryAfter = Math.max(1, Math.ceil((tomorrow.getTime() - Number(new Date(time))) / 1000));
-          }
-          throw error;
+      const time = now(), day = localDay(time);
+      // Older embedders passed a fifth, ignored idempotency digest.
+      const chat = admission && typeof admission === 'object' && isUsageLimited(limits, billingLimits, currency);
+      if (chat && (typeof admission.requestId !== 'string' || !admission.requestId || admission.requestId.length > 1024)) throw new TypeError('Invalid Chat request ID');
+      const groupKey = chat ? groupUsageIdentity(admission.group, admission.groupUsageIdentity) : null;
+      const pricing = chat ? normalizePricing(admission.pricing) : null;
+      const result = await enqueue(db => transaction(db, chat ? 'BEGIN IMMEDIATE' : 'BEGIN', () => {
+        const snapshot = readSnapshot(db, keyId, time);
+        const pendingResponse = db.prepare('SELECT 1 FROM response_usage WHERE key_id=? AND pending=1 AND (?=1 OR currency=?) LIMIT 1')
+          .get(keyId, Number(tokenLimited), currency ?? null);
+        const denied = quotaError(snapshot, limits, billingLimits, currency, time, tokenLimited, pendingResponse);
+        if (denied) return { denied };
+        if (isUsageLimited(limits, billingLimits, currency)) {
+          const pending = db.prepare('SELECT request_id,state FROM chat_stream_pending WHERE key_id=? AND (?=1 OR currency=?) LIMIT 1')
+            .get(keyId, Number(tokenLimited), currency ?? null);
+          if (pending) return { denied: Object.assign(new Error('Chat usage settlement is pending (' + pending.state + '), request ' + pending.request_id), {
+            status: 429, statusCode: 429, type: 'chat_settlement_pending', code: 'chat_settlement_pending',
+          }) };
         }
+        if (chat) db.prepare(`INSERT INTO chat_stream_pending(request_id,key_id,group_identity,pricing,currency,admit_day,admitted_at,require_cached,state)
+          VALUES(?,?,?,?,?,?,?,?,'in_flight')`).run(admission.requestId, keyId, groupKey, JSON.stringify(pricing), currency ?? null, day, new Date(time).toISOString(),
+            Number(limits.cachedTokens > 0 || (billingLimits[currency] > 0 && pricing?.cachedInputPerMillion !== undefined && pricing.cachedInputPerMillion !== pricing.inputPerMillion)));
+        return { snapshot };
+      }));
+      if (result.denied) throw result.denied;
+      return result.snapshot;
+    },
+    listPendingChatStreams() {
+      return enqueue(db => db.prepare(`SELECT request_id AS requestId, admitted_at AS admittedAt,
+        substr(key_id,1,16) AS usageIdentityPrefix, state, currency, require_cached AS requireCached
+        FROM chat_stream_pending ORDER BY admitted_at,request_id`).all().map(row => ({ ...row, requireCached: Boolean(row.requireCached) })));
+    },
+    async finishChatStream({ requestId, outcome, usage } = {}) {
+      if (!['completed', 'rejected', 'interrupted', 'missing_usage'].includes(outcome)) throw new TypeError('Invalid settlement outcome');
+      if (typeof requestId !== 'string' || !requestId) throw new TypeError('Invalid Chat request ID');
+      if (outcome === 'completed') {
+        integer(usage?.inputTokens, 'inputTokens'); integer(usage.outputTokens, 'outputTokens');
+        const sum = integer(usage.inputTokens + usage.outputTokens, 'derived totalTokens');
+        if (usage.totalTokens !== undefined && usage.totalTokens !== sum) throw new TypeError('Inconsistent totalTokens');
+        if (usage.cachedTokens !== undefined && integer(usage.cachedTokens, 'cachedTokens') > usage.inputTokens) throw new TypeError('Inconsistent cachedTokens');
       }
-      if ((currency === 'USD' || currency === 'CNY') && billingLimits?.[currency] > 0 && snapshot.billing.total[currency] >= billingLimits[currency]) {
-        throw Object.assign(new Error('Billing quota exceeded: ' + currency), {
-          status: 429, statusCode: 429, type: 'billing_quota_exceeded', code: 'billing_quota_exceeded', currency,
+      return enqueue(db => {
+        const result = transaction(db, 'BEGIN IMMEDIATE', () => {
+          const row = db.prepare('SELECT * FROM chat_stream_pending WHERE request_id=?').get(requestId);
+          if (!row) return { found: false };
+          if (outcome === 'completed' && row.require_cached && usage.cachedTokens === undefined) outcome = 'missing_usage';
+          if (outcome === 'interrupted' || outcome === 'missing_usage') {
+            db.prepare('UPDATE chat_stream_pending SET state=? WHERE request_id=?').run(outcome, requestId);
+            return { found: true, state: outcome };
+          }
+          if (outcome === 'completed') {
+            const digest = createHash('sha256').update(requestId).digest();
+            db.prepare('INSERT INTO measured_requests(digest) VALUES(?)').run(digest);
+            const pricing = JSON.parse(row.pricing);
+            const counts = [usage.inputTokens, usage.outputTokens, usage.cachedTokens ?? 0, usage.inputTokens + usage.outputTokens];
+            aggregate(db, row.group_identity ? ['', row.key_id, row.group_identity] : ['', row.key_id], row.admit_day,
+              counts, [1, 1, Number(usage.cachedTokens !== undefined), Number(usage.totalTokens !== undefined)], 1, pricing, chargeNanos(pricing, usage) ?? 0);
+          }
+          db.prepare('DELETE FROM chat_stream_pending WHERE request_id=?').run(requestId);
+          return { found: true, state: outcome };
         });
-      }
-      if (pending && (tokenLimited || billingLimits?.[currency] > 0)) {
-        throw Object.assign(new Error('A background response is awaiting usage settlement; retrieve its terminal result or cancel it while the response is accessible. If it is unavailable, ask the administrator to review usage before adjusting the quota or replacing the key'), {
-          status: 429, statusCode: 429, type: 'response_settlement_pending', code: 'response_settlement_pending',
-        });
-      }
-      return snapshot;
+        if (result.state === 'completed') backupOnWrite(db);
+        return result;
+      });
     },
     createBackup() { return enqueue(db => backups.create(db), { fatal: false }); },
     listBackups() { return enqueue(() => backups.list(), { fatal: false }); },

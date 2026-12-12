@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
-import { mkdir, open, unlink, lstat } from 'node:fs/promises';
+import { mkdir, open, unlink, lstat, link, rename } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { resolve, dirname, basename } from 'node:path';
 
 const uid = () => process.geteuid();
@@ -10,7 +11,7 @@ const unsafe = path => new Error('Unsafe deployment path (type, owner or links):
 // Linux deployment tools already rely on /proc and process groups. Walk each
 // component through a held directory fd, never through a user-supplied symlink.
 // Existing shared ancestors (/tmp, /run, /var/log) are NEVER chmodded.
-async function directory(path, { create = false, privateLeaf = false } = {}) {
+async function directory(path, { create = false, privateLeaf = false, trusted = false } = {}) {
   const absolute = resolve(path);
   let handle = await open('/', directoryFlags);
   try {
@@ -29,14 +30,72 @@ async function directory(path, { create = false, privateLeaf = false } = {}) {
       }
       await handle.close();
       handle = next;
-      if (made || (privateLeaf && i === parts.length - 1)) {
+      if (trusted || made || (privateLeaf && i === parts.length - 1)) {
         const info = await handle.stat();
-        if (!info.isDirectory() || info.uid !== uid()) throw unsafe(path);
-        await handle.chmod(0o700);
+        // A sticky shared directory protects our entries (for example /tmp).
+        if (trusted && ((info.uid !== uid() && info.uid !== 0) ||
+            ((info.mode & 0o022) && !(info.mode & 0o1000)))) throw unsafe(path);
+        if (made || (privateLeaf && i === parts.length - 1)) {
+          if (!info.isDirectory() || info.uid !== uid()) throw unsafe(path);
+          await handle.chmod(0o700);
+        }
       }
     }
     return handle;
   } catch (error) { await handle.close(); throw error; }
+}
+
+function checkPrivateFile(info, path) {
+  if (!info.isFile() || Number(info.uid) !== uid() || Number(info.nlink) !== 1) throw unsafe(path);
+}
+
+// Keep the directory and original inode open throughout a read/backup/replace.
+// The caller can stage several outputs before publishing any of them.
+export async function withPrivateFileTarget(path, action) {
+  const parent = await directory(dirname(resolve(path)), { create: true, trusted: true });
+  const target = at(parent, basename(path));
+  let original;
+  let temporary;
+  try {
+    try { original = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const snapshot = await original?.stat({ bigint: true });
+    if (snapshot) checkPrivateFile(snapshot, path);
+
+    async function stage(bytes) {
+      if (temporary) throw new Error('Already staged');
+      const name = at(parent, '.private-' + randomUUID() + '.tmp');
+      const handle = await open(name, 'wx', 0o600);
+      temporary = name;
+      try {
+        await handle.chmod(0o600);
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally { await handle.close(); }
+      return async function publish() {
+        if (original) {
+          const current = await lstat(target, { bigint: true });
+          if (current.dev !== snapshot.dev || current.ino !== snapshot.ino ||
+              current.ctimeNs !== snapshot.ctimeNs || current.nlink !== 1n) throw unsafe(path);
+          await rename(temporary, target);
+          temporary = undefined;
+        } else {
+          // A concurrent creator wins without having its file overwritten.
+          await link(temporary, target);
+          await unlink(temporary);
+          temporary = undefined;
+        }
+        await parent.sync();
+      };
+    }
+    return await action({ original, stage });
+  } finally {
+    try {
+      if (temporary) await unlink(temporary);
+    } finally {
+      try { await original?.close(); } finally { await parent.close(); }
+    }
+  }
 }
 
 export async function ensurePrivateDirectory(path) {
@@ -55,7 +114,7 @@ export async function openPrivateFile(path, { create = false, append = false, ex
     handle = await open(at(parent, basename(path)), flags, 0o600);
     const info = await handle.stat();
     // Refuse hard links too: chmod/write must not affect a different pathname.
-    if (!info.isFile() || info.uid !== uid() || info.nlink !== 1) throw unsafe(path);
+    checkPrivateFile(info, path);
     await handle.chmod(0o600);
     return handle;
   } catch (error) { await handle?.close(); throw error; }

@@ -95,3 +95,22 @@ test('localhost account-scoped idempotency executes concurrent affinity retries 
   assert.equal(executions, 1);
   assert.ok(results.every(result => result.execution === 1));
 });
+
+test('uncommitted selections take no capacity; owner limits span protocols and expire with live bindings', () => {
+  let now = 0;
+  const affinity = createMergedAffinity({maxEntries:2, ttlMs:10, now:() => now});
+  const options = {owner:'a', scope:'chat', idempotencyKey:'one', routes, fingerprint};
+  const first = affinity.prepare(options);
+  const otherRoute = affinity.prepare({...options, preferredFingerprint:routes.find(route => route !== first.route).id});
+  assert.equal(affinity.size, 0);
+  first.commit();
+  assert.throws(() => otherRoute.commit(), {status:409});
+  assert.throws(() => affinity.select({...options, scope:'responses'}), {status:503});
+  assert.equal(affinity.select(options), first.route);
+  affinity.select({...options, owner:'b'});
+  assert.equal(affinity.size, 2);
+  assert.equal(affinity.capacityRejections, 1);
+  now = 10;
+  affinity.select({...options, idempotencyKey:'two'});
+  assert.equal(affinity.size, 1);
+});

@@ -81,8 +81,7 @@ export function createReasoningReplay({maxEntries = 2048, maxBytes = 16 * 1024 *
   }
   function get(scope, kind, identity) {
     prune();
-    const value = entries.get(keyFor(scope, kind, identity))?.value;
-    return value === undefined ? undefined : structuredClone(value);
+    return entries.get(keyFor(scope, kind, identity))?.value;
   }
   function remember(scope, protocol, doc, {affinityScope, rebindFrom} = {}) {
     // Parallel calls share an immutable snapshot. Account its full size per
@@ -124,23 +123,48 @@ export function createReasoningReplay({maxEntries = 2048, maxBytes = 16 * 1024 *
       }
     }
   }
-  function restore(scope, protocol, body) {
+  // Cache wire sizes on the immutable snapshots. A repeated hit must charge
+  // again, but need not re-serialize the cached payload to measure it.
+  const wireSizes = new WeakMap();
+  function fieldBytes(source, field) {
+    let sizes = wireSizes.get(source);
+    if (!sizes) { sizes = new Map(); wireSizes.set(source, sizes); }
+    if (!sizes.has(field)) sizes.set(field, Buffer.byteLength(JSON.stringify(source[field])));
+    return sizes.get(field);
+  }
+  function restore(scope, protocol, body, charge = () => {}) {
+    function restoreField(target, source, field) {
+      // Restored fields belong to existing, non-empty protocol objects.
+      const overhead = Object.hasOwn(target, field)
+        ? -Buffer.byteLength(JSON.stringify(target[field]))
+        : Buffer.byteLength(JSON.stringify(field)) + 2;
+      charge(overhead + fieldBytes(source, field));
+      return {...target, [field]:structuredClone(source[field])};
+    }
     if (protocol === 'responses' && Array.isArray(body.input)) {
-      const seen = new Set(), input = [];
+      const seen = new Set(), insertedGroups = new WeakSet(), input = [];
       let explicitReasoning = false;
       for (let item of body.input) {
         if (item?.role === 'user' || ['function_call_output','custom_tool_call_output'].includes(item?.type)) explicitReasoning = false;
         if (item?.type === 'reasoning') {
           if (!reasoning(item) && !item.encrypted_content && id(item.id)) {
             const saved = get(scope, 'reasoning', item.id);
-            if (saved) item = {...item, content:saved.content};
+            if (saved) item = restoreField(item, saved, 'content');
           }
           seen.add(item.id ?? hash(item));
           explicitReasoning ||= reasoning(item) || Boolean(item.encrypted_content);
         } else if (responseCall(item) && !explicitReasoning) {
-          for (const saved of get(scope, protocol, callKey(protocol, item)) ?? []) {
-            const identity = saved.id ?? hash(saved);
-            if (!seen.has(identity)) {input.push(saved); seen.add(identity);}
+          const group = get(scope, protocol, callKey(protocol, item));
+          if (group && !insertedGroups.has(group)) {
+            for (const [index, saved] of group.entries()) {
+              const identity = saved.id ?? hash(saved);
+              if (!seen.has(identity)) {
+                charge(fieldBytes(group, index) + 1);
+                input.push(structuredClone(saved));
+                seen.add(identity);
+              }
+            }
+            insertedGroups.add(group);
           }
         }
         input.push(item);
@@ -154,17 +178,26 @@ export function createReasoningReplay({maxEntries = 2048, maxBytes = 16 * 1024 *
         const tool = message.content.find(part => part?.type === 'tool_use' && id(part.id));
         const saved = tool && get(scope, protocol, callKey(protocol, tool));
         if (!saved) return message;
-        if (!message.content.some(thinking)) return {...message, content:[...saved, ...message.content]};
+        if (!message.content.some(thinking)) {
+          for (let i = 0; i < saved.length; i++) charge(fieldBytes(saved, i) + 1);
+          return {...message, content:[...structuredClone(saved), ...message.content]};
+        }
         return {...message, content:message.content.map(part => {
           if (part?.type !== 'thinking' || part.signature) return part;
           const original = saved.find(candidate => candidate.type === 'thinking' && candidate.thinking === part.thinking);
-          return original?.signature ? {...part, signature:original.signature} : part;
+          return original?.signature ? restoreField(part, original, 'signature') : part;
         })};
       }
       if (protocol === 'chat' && Array.isArray(message.tool_calls)) {
         const tool = message.tool_calls.find(tool => id(tool?.id));
         const saved = tool && get(scope, protocol, callKey(protocol, tool));
-        if (saved) return {...message, ...Object.fromEntries(Object.entries(saved).filter(([key]) => message[key] == null || message[key] === ''))};
+        if (saved) {
+          let result = message;
+          for (const key of Object.keys(saved)) {
+            if (message[key] == null || message[key] === '') result = restoreField(result, saved, key);
+          }
+          return result;
+        }
       }
       return message;
     })};

@@ -3,7 +3,7 @@
  * Offline importer for router-preparetion.md, Node ESM, no dependencies.
  * Run: node scripts/import-preparation.mjs [--source PATH] [--output PATH] [--force]
  * Without --source, it reads ./router-preparetion.md, then ../router-preparetion.md.
- * Only the output file and its private parent directory are written.
+ * Existing output is backed up under run/backups before forced replacement.
  *
  * Import limitations:
  * - This is the preparation document's schema, not a general Markdown/YAML importer.
@@ -23,8 +23,8 @@
  *   known model-specific routes; shallow override is therefore safe and never
  *   grants a model an undocumented protocol. URLs and keys are never logged.
  */
-import { readFile, mkdir, lstat, chmod, open, rename, unlink } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { withPrivateFileTarget } from './private-files.mjs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -224,34 +224,22 @@ export function buildConfig(text) {
   return { config: { host: '127.0.0.1', port: 8787, groups }, ambiguities, sourceModels: entries.length };
 }
 export async function writePrivate(output, content, force = false) {
-  const parent = dirname(output);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const directory = await lstat(parent);
-  if (!directory.isDirectory() || directory.isSymbolicLink()) fail('unsafe-output-directory');
-  // Refuse existing targets before changing any permissions.
-  try {
-    const s = await lstat(output);
-    if (!force) fail('output-exists-use-force');
-    if (!s.isFile() || s.isSymbolicLink()) fail('unsafe-output-file');
-  } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  await chmod(parent, 0o700);
-  const target = force ? resolve(parent, '.import-' + randomUUID() + '.tmp') : output;
-  let handle;
-  let created = false;
-  try {
-    handle = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    created = true;
-    await handle.chmod(0o600);
-    await handle.writeFile(content, 'utf8');
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    if (force) await rename(target, output);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => {});
-    if (created) await unlink(target).catch(() => {});
-    throw error;
-  }
+  return await withPrivateFileTarget(output, async ({ original, stage }) => {
+    if (original && !force) fail('output-exists-use-force');
+    const publish = await stage(content);
+    let backup = null;
+    if (original) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      backup = 'backup-' + stamp + '-preparation-' + randomUUID() + '.json';
+      await withPrivateFileTarget(resolve(ROOT, 'run/backups', backup), async target => {
+        if (target.original) fail('backup-exists');
+        const publishBackup = await target.stage(await original.readFile());
+        await publishBackup();
+      });
+    }
+    await publish();
+    return backup;
+  });
 }
 async function readSource(path) {
   try { return await readFile(path, 'utf8'); }
@@ -292,13 +280,13 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (source === output) fail('source-output-must-differ');
   const { config, ambiguities } = buildConfig(source === null ? await readDefaultSource() : await readSource(source));
-  await writePrivate(output, JSON.stringify(config, null, 2) + '\n', force);
-  console.log(JSON.stringify({ groups: config.groups.length, models: config.groups.reduce((sum, g) => sum + g.models.length, 0), ambiguities }));
+  const backup = await writePrivate(output, JSON.stringify(config, null, 2) + '\n', force);
+  console.log(JSON.stringify({ ...(backup && { backup }), groups: config.groups.length, models: config.groups.reduce((sum, g) => sum + g.models.length, 0), ambiguities }));
 }
 const HINTS = new Map([
   ['source-not-found', 'place ' + SOURCE_FILE + ' in the project root or its parent, or pass --source PATH'],
   ['source-unreadable', 'the source document is not readable; check its owner and mode (0600 expected)'],
-  ['output-exists-use-force', 'the output already exists; back it up and rerun with: npm run import:preparation -- --force'],
+  ['output-exists-use-force', 'to back up and replace the existing output, rerun with: npm run import:preparation -- --force'],
   ['output-permission-denied', 'the output path is not writable; check the parent directory mode'],
 ]);
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -90,7 +90,7 @@ test('authenticated proxy and non-console requests cannot download token databas
     assert.equal(response.headers['content-disposition'], undefined);
   }
   assert.equal((await f.request(path, { session, peer: '127.0.0.2' })).status, 403);
-  const headers = { host: 'web.example', origin: 'https://web.example' };
+  const headers = { host: 'web.example', origin: 'https://web.example', 'x-forwarded-proto': 'https' };
   const proxySession = await f.login(headers);
   assert.equal((await f.request('/api/token-backups', { session: proxySession, headers })).status, 200);
   const response = await f.request(path, { session: proxySession, headers });

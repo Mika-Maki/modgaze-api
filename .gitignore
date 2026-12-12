@@ -5,6 +5,8 @@ config/*.tmp
 !config/example.json
 /router-preparetion.md
 *.private.json
+modgaze-config-private*.json
+modgaze-virtual-keys*.json
 .env
 .env.*
 *.pem
@@ -17,7 +19,9 @@ run/
 /cf/
 
 # Local diagnostic artifacts and host overrides
+/ignore/
 /audit-*/
+/security-audit/
 /hosts
 /hosts.*
 *.pcap
@@ -43,3 +47,7 @@ coverage/
 
 # Local-only design handoff notes
 /DESIGN.md
+
+# Local-only tunnel startup and Android boot entry
+/tunnelup.sh
+/scripts/boot-start.sh
