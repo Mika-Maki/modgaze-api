@@ -1021,6 +1021,7 @@ body[data-route="console"] .card:hover { border-color: rgba(237, 174, 114, 0.22)
 .form-grid.three { grid-template-columns: repeat(3, 1fr); }
 .form-grid .span-2 { grid-column: span 2; }
 .form-grid .span-all { grid-column: 1 / -1; }
+[data-zstd-fields] .field[hidden] { display: none; }
 .form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
 .form-actions.split { justify-content: space-between; }
 .form-error { display: none; padding: 10px 12px; border-radius: 9px; color: #ffc2ce; background: rgba(158, 47, 45, 0.12); border: 1px solid rgba(207, 91, 81, 0.22); font-size: 11.5px; line-height: 1.55; }

@@ -213,6 +213,44 @@ function groupRateLimitFields(limits = {}, prefix = 'group-limits') {
     rateLimitField('rateRpm', '分组 RPM（每 60 秒）', limits.rpm ?? 0, prefix);
 }
 
+function zstdRequestFields(setting, { override = false, prefix = '' } = {}) {
+  const inherit = override || settings().legacyZstd;
+  const mode = !setting && inherit ? 'inherit' : setting?.enabled ? 'on' : 'off';
+  const modes = [['off', '关闭'], ['on', '开启']];
+  if (inherit) modes.unshift(['inherit', override ? '跟随分组' : '沿用旧版地址配置']);
+  const options = modes.map(([key, label]) =>
+    '<option value="' + key + '"' + (mode === key ? ' selected' : '') + '>' + label + '</option>').join('');
+  const levels = Array.from({ length: 22 }, (_, index) => {
+    const level = index + 1;
+    const hint = level === 1 ? ' · 速度优先' : level === 3 ? ' · 默认' : level === 22 ? ' · 压缩率优先' : '';
+    return '<option value="' + level + '"' + (level === (setting?.level ?? 3) ? ' selected' : '') + '>' + level + hint + '</option>';
+  }).join('');
+  return '<div class="form-grid two span-all" data-zstd-fields>' +
+    '<label class="field">' + (override ? 'Zstd 请求压缩' : '分组默认 Zstd 请求压缩') +
+    '<select class="select" name="' + prefix + 'zstdMode" data-zstd-mode>' + options + '</select></label>' +
+    '<label class="field"' + (mode === 'inherit' ? ' hidden' : '') + '>压缩等级<select class="select" name="' + prefix + 'zstdLevel" data-zstd-level' +
+    (mode === 'on' ? '' : ' disabled') + '>' + levels + '</select></label></div>';
+}
+
+function readZstdRequest(root, prefix = '') {
+  const mode = root.querySelector('[name="' + prefix + 'zstdMode"]')?.value;
+  if (!mode) return undefined;
+  if (mode === 'inherit') return null;
+  // Read the disabled select too, so switching off preserves the chosen level.
+  const level = Number(root.querySelector('[name="' + prefix + 'zstdLevel"]').value);
+  if (!Number.isInteger(level) || level < 1 || level > 22) throw new Error('Zstd 压缩等级必须是 1–22 的整数');
+  return { enabled: mode === 'on', level };
+}
+
+function zstdRequestLabel(route, group) {
+  const setting = route.zstdRequest ?? group.zstdRequest;
+  if (!setting && settings().legacyZstd) return 'Zstd 依据旧版地址配置';
+  const value = setting?.enabled ? 'Zstd ' + setting.level + ' 级' : 'Zstd 关闭';
+  return route.zstdRequest ? value : value + '（跟随分组）';
+}
+
+export { zstdRequestFields, readZstdRequest, zstdRequestLabel };
+
 /* ---------------- API ---------------- */
 function retryAfterSeconds(raw) {
   if (raw === null || raw === undefined || String(raw).trim() === '') return null;

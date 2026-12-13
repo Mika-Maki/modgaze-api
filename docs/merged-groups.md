@@ -6,7 +6,7 @@ MergedGroup 使用 `type: "merged"`，将上游连接统一保存在分组的 `u
 
 1. 打开「上游分组 → 新建」，分组类型选择 **MergedGroup · 共享上游池**。
 2. 添加上游，填写唯一 ID、名称、协议、Base URL，每行填写一条 API Key。每项代表一个 URL 与其 Key 池；一个地址提供多种协议时，可分别添加池项。
-3. 填写模型 ID 并创建，管理台生成分组的 MR Key。模型列表、编辑、克隆、启停、限流、Key 轮换和用量统计与普通分组共用原有操作。
+3. 选择分组默认的 Zstd 请求压缩设置。每个上游可以跟随分组、单独开启并选择 1–22 级，或单独关闭。填写模型 ID 并创建，管理台生成分组的 MR Key。
 4. 「编辑模型」中的共享上游选择指定模型使用的池项。未勾选时使用所有已启用、协议匹配的上游。`upstreamModel` 仍可配置实际发送给上游的模型名。
 5. 在详情页「管理共享池」添加或移除上游、增补 Key、取消勾选旧 Key。已有 Key 以掩码显示，通过 ID 保留，保存时无需重新输入。已有上游 ID 固定，名称、地址、协议、鉴权和启用状态可编辑。
 6. 添加模型时可选择池项获取模型目录，管理台使用该池项的首个 Key；连通性测试和协议探测使用模型绑定范围内首个匹配的 URL/Key。
@@ -22,6 +22,7 @@ MergedGroup 使用 `type: "merged"`，将上游连接统一保存在分组的 `u
     "type": "merged",
     "name": "共享模型组",
     "virtualApiKeys": [{"env": "MODGAZE_CLIENT_KEY"}],
+    "zstdRequest": {"enabled": true, "level": 3},
     "upstreams": [
       {
         "id": "provider-a",
@@ -34,6 +35,7 @@ MergedGroup 使用 `type: "merged"`，将上游连接统一保存在分组的 `u
         "id": "provider-b",
         "protocol": "chat",
         "baseURL": "https://provider-b.example/v1",
+        "zstdRequest": {"enabled": false},
         "apiKeys": [{"env": "PROVIDER_B_KEY"}]
       }
     ],
@@ -44,6 +46,8 @@ MergedGroup 使用 `type: "merged"`，将上游连接统一保存在分组的 `u
   }]
 }
 ```
+
+示例中，`provider-a` 的两个 Key 都跟随分组使用 Zstd 3 级，`provider-b` 使用普通 JSON。上游切换后，路由器会按新池项重新编码正文。池项的 `enabled` 控制是否参与选路，`zstdRequest.enabled` 只控制发往该上游的请求压缩。仅对接受 Zstd 请求体的上游开启[请求压缩](../README.md#上游请求压缩)。
 
 `protocol` 支持 `chat`、`responses`、`messages`、`embeddings`、`images`、`google`。`auth` 可省略并跟随协议，或指定 `bearer`、`x-api-key`、`x-goog-api-key`。`enabled` 默认为 `true`。每项至少保留一个有效 Key，每个模型至少保留一个启用的绑定上游；变更导致绑定失效时，整个保存事务被拒绝，原配置保持不变。
 
@@ -69,6 +73,7 @@ DeepSeek 工具续轮先使用已记录的 URL/Key 并补全思考内容。该 K
 - 省略项内 `apiKeys`：保留该项全部旧 Key。
 - 提供 `apiKeys`：替换该项 Key 列表。字符串或 `{"env": "NAME"}` 添加密钥；`{"id": "已返回的密钥ID"}` 保留当前池项中的旧密钥。
 - 从数组移除池项：删除该上游；先调整引用该项的模型绑定。
+- 省略池项的 `zstdRequest` 会保留已有设置。发送 `"zstdRequest": {"enabled": true, "level": 1}` 可指定独立等级，发送 `"zstdRequest": null` 恢复跟随分组。
 
 模型增改沿用 `POST /api/groups/:id/models` 和 `PATCH /api/groups/:id/models/:modelId`，通过 `upstreamIds` 修改绑定。已保存池的目录发现使用 `POST /api/groups/:id/discover`，传 `{"upstreamId": "provider-a"}`；协议可同时指定并须与该池项一致。
 

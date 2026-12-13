@@ -9,6 +9,10 @@
   "groups": [
     {
       "id": "example",
+      "zstdRequest": {
+        "enabled": false,
+        "level": 3
+      },
       "apiKeys": [
         {
           "env": "MODGAZE_API_KEY"

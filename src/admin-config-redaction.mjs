@@ -17,7 +17,8 @@ const fields = (...names) => Object.fromEntries(names.map(name => [name, scalar]
 const byProtocol = shape => Object.fromEntries(PROTOCOLS.map(name => [name, shape]));
 const provenance = fields('contextWindow', 'maxOutputTokens', 'input', 'reasoningEfforts');
 const rateLimits = fields('maxConcurrent', 'rpm');
-const route = { ...fields('baseURL', 'project', 'organization'), auth: authSchemes, upstreamApiKey: credential };
+const zstdRequest = fields('enabled', 'level');
+const route = { ...fields('baseURL', 'project', 'organization'), auth: authSchemes, upstreamApiKey: credential, zstdRequest };
 const model = {
   ...fields('id', 'name', 'upstreamModel', 'contextWindow', 'maxInputTokens', 'maxOutputTokens',
     'reasoningPreset', 'metadataSource', 'responseCompatibility'),
@@ -39,9 +40,9 @@ const keyInfo = {
 const group = {
   ...fields('id', 'name', 'note', 'enabled'), type: new Set(['standard', 'merged']),
   apiKeys: [credential], virtualApiKeys: [credential], upstreamApiKey: credential,
-  virtualKeyMeta: keyMetadata, apiKeyMeta: keyMetadata, rateLimits, routes: byProtocol(route), models: [model],
+  virtualKeyMeta: keyMetadata, apiKeyMeta: keyMetadata, rateLimits, zstdRequest, routes: byProtocol(route), models: [model],
   upstreams: [{ ...fields('id', 'name', 'enabled', 'baseURL', 'project', 'organization'),
-    auth: authSchemes, protocol: protocols, apiKeys: [credential] }],
+    auth: authSchemes, protocol: protocols, apiKeys: [credential], zstdRequest }],
 };
 const limits = fields('maxConcurrent', 'rpm', 'perIpMaxConcurrent', 'perIpRpm');
 const tls = { ...fields('enabled', 'host', 'port'), allowedHosts: [scalar] };

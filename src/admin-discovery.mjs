@@ -2,6 +2,7 @@ import { PROTOCOLS, upstreamURL } from './router.mjs';
 import { HttpError, httpError } from './admin-store.mjs';
 import { secretRedactor } from './secrets.mjs';
 import { redactFernet } from './response-privacy.mjs';
+import { fetchWithFallback, getUpstreamFallbacks } from './request-compression.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const unsafeKeys = new Set(['__proto__', 'prototype', 'constructor']);
@@ -172,7 +173,10 @@ function nextPage(payload, current, initial) {
   return null;
 }
 
-export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAuth, routeContext = {}, privateKeys = [], timeoutMs = 15000, maxResponseBytes = 2 * 1024 * 1024, maxPages = 10, maxModels = 2000 } = {}) {
+export async function discoverUpstreamModels(body, options = {}) {
+  const { fetchImpl = fetch, routeAuth, routeContext = {}, privateKeys = [],
+    timeoutMs = 15000, maxResponseBytes = 2 * 1024 * 1024, maxPages = 10, maxModels = 2000 } = options;
+  const upstreamFallbacks = getUpstreamFallbacks(options);
   const { baseURL, key, protocols } = discoveryInput(body);
   const signal = AbortSignal.timeout(timeoutMs);
   const budget = { bytes: 0, maxBytes: maxResponseBytes };
@@ -191,7 +195,7 @@ export async function discoverUpstreamModels(body, { fetchImpl = fetch, routeAut
   try {
     while (page) {
       if (pages.has(page.href) || pages.size >= maxPages) throw httpError(502, '上游模型列表分页过多或重复，请手动添加模型');
-      const response = await fetchImpl(page, { method: 'GET', headers, redirect: 'manual', signal });
+      const response = await fetchWithFallback(fetchImpl, page, { method: 'GET', headers, redirect: 'manual', signal }, upstreamFallbacks);
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         if (!pages.size) {

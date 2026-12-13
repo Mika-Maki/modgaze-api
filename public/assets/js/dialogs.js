@@ -1,4 +1,4 @@
-import { canCreateVirtualKey, directKeyHint, billingCards, billingAmount, validBilling, tokenUsageCards, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
+import { zstdRequestFields, canCreateVirtualKey, directKeyHint, billingCards, billingAmount, validBilling, tokenUsageCards, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "./core.js";
 import { mountBulkCatalog, mountGroupDiscovery, renderModelCatalog, renderModelProtocolFields, mountModelCatalog } from './model-discovery.js';
 import { renderReasoningEditor, mountReasoningEditor } from './reasoning.js';
 /* ---------------- command palette ---------------- */
@@ -85,7 +85,7 @@ function openCreateGroupModal() {
     title: '新建上游分组', subtitle: '一个分组 = 一套上游凭证 + 路由 + 模型目录。保存后立即生效。', size: 'wide', icon: 'plus',
     body: '<form class="form-grid two" data-form="create-group" id="create-group-form">' +
       '<label class="field span-2">分组类型<select class="select" name="type"><option value="standard">普通分组</option><option value="merged">MergedGroup · 共享上游池</option></select></label><template data-new-pool></template>' +
-      '<div class="field"><label>分组 ID <span class="req">*</span></label><input class="input" name="id" value="' + esc(id) + '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"><span class="field-hint">字母、数字、点、下划线、短横线；作为内部标识。</span></div>' +
+      '<div class="field"><label>分组 ID <span class="req">*</span></label><input class="input" name="id" value="' + esc(id) + '" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,63}"><span class="field-hint">字母、数字、点、下划线、短横线；作为内部标识。</span></div>' +
       '<div class="field"><label>展示名称</label><input class="input" name="name" placeholder="例如：OpenAI 官方、Kimi 高速通道"></div>' +
       '<div class="field span-2"><label>上游 Base URL <span class="req">*</span></label><input class="input" name="baseURL" placeholder="https://api.example.com/v1" required><span class="field-hint">API 前缀，不要填写 /chat/completions 或 /messages 完整路径。</span></div>' +
       '<div class="field span-2"><label>协议</label><div class="chip-row" style="gap:12px">' + protocols + '</div><span class="field-hint">选中的协议会共用同一个 Base URL；保存后可分别修改成不同上游。</span></div>' +
@@ -93,6 +93,7 @@ function openCreateGroupModal() {
       '<div class="field span-2"><div class="flex items-center justify-between gap-2"><label class="checkbox-row"><input type="checkbox" name="autoDiscover" checked> 自动获取上游模型信息</label><button class="btn btn-sm" type="button" data-discovery-refresh>' + icon('refresh') + ' 获取模型</button></div><span class="field-hint" data-discovery-status role="status" aria-live="polite">填写上游地址和 API Key 后自动获取模型、上下文、思考等级与声明协议。</span></div>' +
       '<div class="field span-2" data-discovery-preview></div>' +
       '<div class="field span-2"><label>模型 ID 列表 <span class="req">*</span></label><textarea class="textarea" name="models" placeholder="自动获取，或手动填写 model-a&#10;model-b&#10;model-c"></textarea><span class="field-hint">每行一个；模型 ID 中的逗号会原样保留。删除不需要的 ID 即可取消导入；保留的模型会带入上游已声明的能力。</span></div>' +
+      zstdRequestFields() +
       '<details class="field span-2"><summary>高级配置：能力覆盖、限流与虚拟 Key</summary><div class="form-grid two">' +
       '<div class="field"><label>统一上下文窗口（可选）</label><input class="input" name="contextWindow" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
       '<div class="field"><label>统一最大输出 tokens（可选）</label><input class="input" name="maxOutputTokens" type="number" min="1" placeholder="留空 = 使用各模型的上游声明"></div>' +
@@ -111,11 +112,12 @@ function openCreateGroupModal() {
 
 function openEditGroupModal(group) {
   openModal({
-    title: '编辑分组', subtitle: '修改展示名、内部 ID 或分组限流；保存后立即生效。重命名不会影响已有 Key。', icon: 'edit',
+    title: '编辑分组', subtitle: '保存后立即生效。重命名会保留已有 Key。', icon: 'edit',
     body: '<form class="form-grid" data-form="group-basic" data-group-type="' + esc(group.type || 'standard') + '" data-group="' + esc(group.id) + '">' +
-      (group.type === 'merged' ? poolEditor(group.upstreams) : '') +
       '<div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc(group.name) + '" maxlength="80"></div>' +
-      '<div class="field"><label>分组 ID</label><input class="input" name="newId" value="' + esc(group.id) + '" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"><span class="field-hint">修改后 URL 与配置中的 ID 会同步变化。</span></div>' +
+      '<div class="field"><label>分组 ID</label><input class="input" name="newId" value="' + esc(group.id) + '" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,63}"><span class="field-hint">修改后 URL 与配置中的 ID 会同步变化。</span></div>' +
+      zstdRequestFields(group.zstdRequest) +
+      (group.type === 'merged' ? poolEditor(group.upstreams) : '') +
       '<div class="field"><label>分组限流</label><span class="field-hint">0 = 无上限；同组所有 Key 共享预算。RPM 按每 60 秒计数，并发包含 SSE 全生命周期。</span></div>' +
       groupRateLimitFields(group.rateLimits || {}, 'edit-group-limits') +
       '<label class="switch"><input type="checkbox" name="enabled" ' + (group.enabled ? 'checked' : '') + '><span class="track"></span><span>允许这个分组接受客户端请求</span></label>' +
@@ -140,6 +142,7 @@ function openRouteModal(group, protocol, modelId) {
       '<div class="field"><label>鉴权方式</label><select class="select" name="auth">' + authOptions + '</select></div>' +
       '<div class="field"><label>路由级上游 Key（可选）</label><input class="input" name="upstreamApiKey" type="password" autocomplete="off" placeholder="' + esc(keyHint) + '"><span class="field-hint">用于同分组内不同协议使用不同 Key；留空保留现有值。</span></div>' +
       (route?.key ? '<label class="checkbox-row"><input type="checkbox" name="clearKey"> 清除这个路由级 Key，改用分组级 Key</label>' : '') +
+      zstdRequestFields(route?.zstdRequest, { override: true }) +
       '<div class="form-error" role="alert"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('check') + ' 保存路由</button></div></form>',
   });
@@ -151,7 +154,9 @@ function openModelModal(group, model) {
   const routeBlocks = PROTOCOLS.map(function (protocol) {
     const route = model?.routes?.[protocol];
     const authOptions = [...new Set(Object.values(PROTOCOL_AUTH))].map(function (value) { return '<option value="' + value + '" ' + ((route?.auth || PROTOCOL_AUTH[protocol]) === value ? 'selected' : '') + '>' + value + '</option>'; }).join('');
-    return '<div class="inline-toggle" style="align-items:flex-start;flex-direction:column"><div class="flex justify-between items-center w-full gap-2"><span class="proto proto-' + protocol + '">' + PROTOCOL_LABEL[protocol] + '</span>' + (route ? '<span class="badge badge-purple">已有覆盖</span>' : '<span class="badge">跟随分组</span>') + '</div><div class="form-grid two w-full" style="margin-top:9px"><div class="field span-2"><label>Base URL</label><input class="input" name="route_' + protocol + '_baseURL" value="' + esc(route?.baseURL || '') + '" placeholder="留空跟随分组路由"><span class="field-hint">' + (route?.key ? '现有路由 Key：' + esc(route.key.masked) + '，留空保留。' : '') + '</span></div><div class="field"><label>鉴权</label><select class="select" name="route_' + protocol + '_auth">' + authOptions + '</select></div><div class="field"><label>路由 Key（可选）</label><input class="input" name="route_' + protocol + '_key" type="password" autocomplete="off" placeholder="' + (route?.key ? '保留现有 Key' : '可选') + '"></div><label class="checkbox-row span-2"><input type="checkbox" name="route_' + protocol + '_clear"> 删除这个协议的路由覆盖</label></div></div>';
+    return '<div class="inline-toggle" style="align-items:flex-start;flex-direction:column"><div class="flex justify-between items-center w-full gap-2"><span class="proto proto-' + protocol + '">' + PROTOCOL_LABEL[protocol] + '</span>' + (route ? '<span class="badge badge-purple">已有覆盖</span>' : '<span class="badge">跟随分组</span>') + '</div><div class="form-grid two w-full" style="margin-top:9px"><div class="field span-2"><label>Base URL</label><input class="input" name="route_' + protocol + '_baseURL" value="' + esc(route?.baseURL || '') + '" placeholder="留空跟随分组路由"><span class="field-hint">' + (route?.key ? '现有路由 Key：' + esc(route.key.masked) + '，留空保留。' : '') + '</span></div><div class="field"><label>鉴权</label><select class="select" name="route_' + protocol + '_auth">' + authOptions + '</select></div><div class="field"><label>路由 Key（可选）</label><input class="input" name="route_' + protocol + '_key" type="password" autocomplete="off" placeholder="' + (route?.key ? '保留现有 Key' : '可选') + '"></div>' +
+      zstdRequestFields(route?.zstdRequest, { override: true, prefix: 'route_' + protocol + '_' }) +
+      '<label class="checkbox-row span-2"><input type="checkbox" name="route_' + protocol + '_clear"> 删除这个协议的路由覆盖</label></div></div>';
   }).join('');
   const inputValue = (model?.input || []).join(', ');
   const defaults = model?.defaults ? JSON.stringify(model.defaults, null, 2) : '';
@@ -277,7 +282,7 @@ function openKeyLabelModal(key, source, groupId) {
 function openCloneModal(group) {
   openModal({
     title: '克隆分组', subtitle: '复制路由与模型，重新生成虚拟 Key；不会复制直通 Key。', icon: 'copy', size: 'narrow',
-    body: '<form class="form-grid" data-form="clone-group" data-group="' + esc(group.id) + '"><div class="field"><label>新分组 ID</label><input class="input" name="id" value="' + esc(group.id + '-copy') + '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"></div><div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc((group.name || group.id) + ' 副本') + '"></div>' + (group.type !== 'merged' ? '<label class="field span-2">克隆使用的上游 Key（可选）<input class="input" name="cloneUpstreamKey" type="password" autocomplete="off"><span class="field-hint">仅有直通 Key 的源分组，请在这里填写上游凭证；新分组将生成独立的虚拟 Key。</span></label>' : '') + keyExpiryField() + keyTokenLimitFields() + keyBillingLimitFields() + '<div class="info-box">' + icon('key') + '<span>克隆会复用上游 Key 与模型，并为新分组生成新的虚拟 Key，避免和原分组冲突。</span></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('copy') + ' 克隆</button></div></form>',
+    body: '<form class="form-grid" data-form="clone-group" data-group="' + esc(group.id) + '"><div class="field"><label>新分组 ID</label><input class="input" name="id" value="' + esc(group.id + '-copy') + '" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,63}"></div><div class="field"><label>展示名称</label><input class="input" name="name" value="' + esc((group.name || group.id) + ' 副本') + '"></div>' + (group.type !== 'merged' ? '<label class="field span-2">克隆使用的上游 Key（可选）<input class="input" name="cloneUpstreamKey" type="password" autocomplete="off"><span class="field-hint">仅有直通 Key 的源分组，请在这里填写上游凭证；新分组将生成独立的虚拟 Key。</span></label>' : '') + keyExpiryField() + keyTokenLimitFields() + keyBillingLimitFields() + '<div class="info-box">' + icon('key') + '<span>克隆会复用上游 Key 与模型，并为新分组生成新的虚拟 Key，避免和原分组冲突。</span></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-ghost" type="button" data-action="close-modal">取消</button><button class="btn btn-primary" type="submit">' + icon('copy') + ' 克隆</button></div></form>',
   });
 }
 

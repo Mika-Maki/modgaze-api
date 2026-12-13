@@ -40,6 +40,12 @@ function handleInput(event) {
 
 function handleChange(event) {
   const target = event.target;
+  if (target.matches('[data-zstd-mode]')) {
+    const level = target.closest('[data-zstd-fields]').querySelector('[data-zstd-level]');
+    level.disabled = target.value !== 'on';
+    level.closest('label').hidden = target.value === 'inherit';
+    return;
+  }
   if (!target.matches('[data-file="config"]')) return;
   const file = target.files && target.files[0];
   if (!file) return;

@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {normalizeUpstreams, sanitizeGroup} from '../src/admin-store.mjs';
+import { readZstdRequest } from '../public/assets/js/core.js';
+import { readPool, poolEditor } from '../public/assets/js/merged-editor.js';
 
 const source = await readFile(new URL('../public/assets/js/merged-editor.js', import.meta.url),'utf8');
-const {readPool} = vm.runInNewContext(source.replace(/^import .*;$/m,'').replaceAll('export function','function') + ';({readPool})', {PROTOCOL_AUTH:{chat:'bearer'}});
 function fields(keys, keep = [], context = {}) {
   const values = {id:'a', name:'A', baseURL:'https://example.test/v1', protocol:'chat', keys, ...context};
   return {querySelector(s){const name = s.split('"')[1];if(name==='enabled') return {checked:true};return name in values ? {value:values[name]} : null;}, querySelectorAll(s){assert.equal(s,'[data-keep-key]:checked');return keep.map(value => ({value}));}};
@@ -13,6 +14,24 @@ function fields(keys, keep = [], context = {}) {
 test('creating a pool sends separate keys and identifies the upstream', () => {
   const [u] = readPool({querySelectorAll:()=>[fields(' first\n second ')]});
   assert.deepEqual(JSON.parse(JSON.stringify(u)),{id:'a',name:'A',baseURL:'https://example.test/v1',protocol:'chat',auth:'bearer',enabled:true,apiKeys:['first','second']});
+});
+test('each pool entry can inherit, disable or select its own Zstd level', () => {
+  const rows = [
+    fields('first', [], { id: 'first', pool_zstdMode: 'inherit', pool_zstdLevel: '3' }),
+    fields('second', [], { id: 'second', pool_zstdMode: 'off', pool_zstdLevel: '11' }),
+    fields('third', [], { id: 'third', pool_zstdMode: 'on', pool_zstdLevel: '7' }),
+  ];
+  const payload = readPool({ querySelectorAll: () => rows });
+  assert.deepEqual(payload.map(row => row.zstdRequest), [null, { enabled: false, level: 11 }, { enabled: true, level: 7 }]);
+  const html = poolEditor(payload);
+  assert.match(html, /value="inherit" selected>跟随分组/);
+  assert.match(html, /value="11" selected>11/);
+  assert.match(html, /value="7" selected>7/);
+  assert.equal(html.match(/data-zstd-level disabled/g).length, 2);
+  assert.equal(html.match(/hidden>压缩等级/g).length, 1);
+  assert.throws(() => readPool({
+    querySelectorAll: () => [fields('first', [], { pool_zstdMode: 'on', pool_zstdLevel: '23' })],
+  }), /Zstd/);
 });
 test('pool context survives keep, edit and clear round trips', () => {
   let upstreams = [{id:'a',protocol:'chat',baseURL:'https://example.test/v1',apiKeys:['synthetic-key'],project:'project-old',organization:'org-old'}];
@@ -35,7 +54,7 @@ test('editing sends selected existing key IDs and new keys only', () => {
 test('group-basic PATCH includes the edited upstream and its retained key reference', async () => {
   const js = await readFile(new URL('../public/assets/js/forms.js',import.meta.url),'utf8');
   const requests=[];
-  const handler=vm.runInNewContext(js.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"];$/gm,'').replaceAll('export async function','async function')+';handleSubmit',{app:{},readPool,FormData:class{get(n){return ({newId:'g',name:'Merged',rateMaxConcurrent:'0',rateRpm:'0'})[n];}},api:async(path,opt)=>{requests.push({path,...opt});return {group:{id:'g'}};},loadState:async()=>false,closeModal(){},toast(){}});
+  const handler=vm.runInNewContext(js.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"];$/gm,'').replaceAll('export async function','async function')+';handleSubmit',{app:{},readPool,readZstdRequest,FormData:class{get(n){return ({newId:'g',name:'Merged',rateMaxConcurrent:'0',rateRpm:'0'})[n];}},api:async(path,opt)=>{requests.push({path,...opt});return {group:{id:'g'}};},loadState:async()=>false,closeModal(){},toast(){}});
   const form={dataset:{form:'group-basic',group:'g',groupType:'merged'},querySelectorAll:()=>[fields('new',['old'])],querySelector:()=>({checked:true,classList:{add(){},remove(){},toggle(){}}})};
   await handler({target:{closest:()=>form},preventDefault(){}});
   assert.equal(requests[0].method,'PATCH');assert.equal(requests[0].path,'/api/groups/g');assert.deepEqual(JSON.parse(JSON.stringify(requests[0].body.upstreams[0].apiKeys)),[{id:'old'},'new']);
@@ -61,7 +80,6 @@ test('unsaved merged Provider discovery imports models and invalidates changed c
 
 
 test('existing pool editor omits draft discovery controls while creation includes them', () => {
-  const {poolEditor} = vm.runInNewContext(source.replace(/^import .*;$/m,'').replaceAll('export function','function') + ';({poolEditor})', {PROTOCOLS:['chat'],PROTOCOL_LABEL:{chat:'Chat'},PROTOCOL_AUTH:{chat:'bearer'},esc:String});
   assert.match(poolEditor(), /data-pool-discover/);
   assert.doesNotMatch(poolEditor([{id:'saved',protocol:'chat'}]), /data-pool-discover|data-pool-catalog/);
 });
