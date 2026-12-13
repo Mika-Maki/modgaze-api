@@ -11,6 +11,7 @@ import { adminClient, trustedProxyAddresses } from './admin-client.mjs';
 import { normalizeIngressLimits, normalizeRateLimits, normalizeGroupRateLimits, createRequestLimiter } from './rate-limit.mjs';
 import { createResponseScope, createResponseObserver } from './response-scope.mjs';
 import { createGunzip, createBrotliDecompress, createUnzip } from 'node:zlib';
+import { encodeUpstreamBody, fallbackURL, getUpstreamFallbacks, normalizeZstdRequest, unavailableStatus, validateUpstreamSettings } from './request-compression.mjs';
 import { secretRedactor, createReplacementStream } from './secrets.mjs';
 import { redactFernet, responsePrivacyStream, fernetTextStream } from './response-privacy.mjs';
 import { structuredErrorAlias } from './error-alias.mjs';
@@ -37,6 +38,7 @@ const positive = (n, fallback, name) => {
 
 function validateRoute(route, label) {
   if (!object(route)) throw new Error('Invalid route: ' + label);
+  if (route.zstdRequest !== undefined) route.zstdRequest = normalizeZstdRequest(route.zstdRequest);
   let url;
   try { url = new URL(route.baseURL); } catch { throw new Error('Invalid baseURL: ' + label); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Unsafe baseURL: ' + label);
@@ -50,6 +52,7 @@ function validateRoute(route, label) {
 export function compileConfig(input) {
   const config = structuredClone(input);
   if (!object(config) || !Array.isArray(config.groups) || !config.groups.length) throw new Error('At least one key group is required');
+  validateUpstreamSettings(config);
   config.host ??= '127.0.0.1';
   config.port ??= 8787;
   if (typeof config.host !== 'string' || !Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error('Invalid listen address');
@@ -74,6 +77,7 @@ export function compileConfig(input) {
     if (ledgerId && ledgerIds.has(ledgerId)) throw new Error('Duplicate groupUsageIdentity');
     if (ledgerId) ledgerIds.add(ledgerId);
     group.rateLimits = normalizeGroupRateLimits(group.rateLimits);
+    if (group.zstdRequest !== undefined) group.zstdRequest = normalizeZstdRequest(group.zstdRequest);
     group.apiKeys ??= [];
     group.virtualApiKeys ??= [];
     if (!Array.isArray(group.apiKeys) || !Array.isArray(group.virtualApiKeys)) throw new Error('Group requires apiKeys or virtualApiKeys');
@@ -342,43 +346,63 @@ async function checkTokenQuota(store, usageId, limits, deadline, res, billingLim
   }
 }
 
-function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, onTerminalChatUsage, meteredRequestId, onDispatch, onStatus, replay, replayScope, replayAffinity, onFailure, onAccepted }) {
-  return new Promise(resolve => {
-    const headers = { 'accept-encoding': 'identity' };
-    const connectionHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
-    for (const [name, value] of Object.entries(req.headers)) {
-      if (HOP.has(name) || connectionHeaders.has(name) || value === undefined) continue;
-      if (['accept', 'anthropic-version', 'anthropic-beta', 'openai-beta', 'idempotency-key', 'x-request-id'].includes(name) || name.startsWith('x-stainless-')) headers[name] = Array.isArray(value) ? value.map(v => redact.text(v)) : redact.text(value);
-    }
-    if (headers['idempotency-key'] !== undefined) headers['idempotency-key'] = digest(JSON.stringify([owner, headers['idempotency-key']]));
-    if (meteredRequestId) headers['x-request-id'] = meteredRequestId;
-    for (const name of ['project', 'organization']) if (route[name] !== undefined) headers['openai-' + name] = route[name];
-    const upstreamKey = route.upstreamApiKey ?? group.upstreamApiKey ?? key;
-    const auth = route.auth ?? (protocol === 'messages' ? 'x-api-key' : protocol === 'google' ? 'x-goog-api-key' : 'bearer');
-    if (auth !== 'bearer') headers[auth] = upstreamKey;
-    else headers.authorization = 'Bearer ' + upstreamKey;
-    if (protocol === 'messages') headers['anthropic-version'] ??= '2023-06-01';
-    if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = body.length; }
+async function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, onTerminalChatUsage, meteredRequestId, onDispatch, onStatus, replay, replayScope, replayAffinity, onFailure, onAccepted }) {
+  const headers = { 'accept-encoding': 'identity' };
+  const wireBody = await encodeUpstreamBody(body, headers, route, group, config.zstdRequestOrigins);
+  if (res.destroyed || req.aborted) return;
+  const backup = fallbackURL(target, getUpstreamFallbacks(config));
+  const connectionHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map(x => x.trim()));
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (HOP.has(name) || connectionHeaders.has(name) || value === undefined) continue;
+    if (['accept', 'anthropic-version', 'anthropic-beta', 'openai-beta', 'idempotency-key', 'x-request-id'].includes(name) || name.startsWith('x-stainless-')) headers[name] = Array.isArray(value) ? value.map(v => redact.text(v)) : redact.text(value);
+  }
+  if (headers['idempotency-key'] !== undefined) headers['idempotency-key'] = digest(JSON.stringify([owner, headers['idempotency-key']]));
+  if (meteredRequestId) headers['x-request-id'] = meteredRequestId;
+  for (const name of ['project', 'organization']) if (route[name] !== undefined) headers['openai-' + name] = route[name];
+  const upstreamKey = route.upstreamApiKey ?? group.upstreamApiKey ?? key;
+  const auth = route.auth ?? (protocol === 'messages' ? 'x-api-key' : protocol === 'google' ? 'x-goog-api-key' : 'bearer');
+  if (auth !== 'bearer') headers[auth] = upstreamKey;
+  else headers.authorization = 'Bearer ' + upstreamKey;
+  if (protocol === 'messages') headers['anthropic-version'] ??= '2023-06-01';
+  if (wireBody !== undefined) {
+    headers['content-type'] = 'application/json';
+    headers['content-length'] = wireBody.length;
+  }
+
+  const dispatch = destination => new Promise(resolve => {
+    const canSwitch = () => destination === target && backup && !res.headersSent &&
+      !res.destroyed && !req.aborted && Date.now() < deadline;
     let finished = false;
     let incoming;
     let timer;
+    let connectTimer;
     // Check the absolute deadline before creating an upstream request, even if
     // synchronous work or promise continuations ran ahead of the deadline timer.
     const idleTimeoutMs = Math.min(config.upstreamTimeoutMs, remainingTime(deadline));
     // Set the initial socket timeout too: request.setTimeout() only applies
     // after connect, leaving slow DNS under the global Agent's 5s default.
-    const outgoing = (target.protocol === 'https:' ? https : http).request(target, { method: req.method, headers, timeout: idleTimeoutMs });
+    const outgoing = (destination.protocol === 'https:' ? https : http).request(destination, { method: req.method, headers, timeout: idleTimeoutMs });
     // Node has validated the target and headers. No bytes have been written.
-    try { onDispatch(); } catch (error) {
+    try { if (destination === target) onDispatch(wireBody?.length ?? 0); } catch (error) {
       outgoing.on('error', () => {});
       outgoing.destroy();
       throw error;
     }
-    const finish = result => { if (finished) return; finished = true; clearTimeout(timer); res.off('close', disconnected); resolve(result); };
+    const finish = result => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(connectTimer);
+      res.off('close', disconnected);
+      resolve(result);
+    };
     let failureReported = false;
     const reportFailure = http => { if (failureReported) return false; failureReported = true; return onFailure?.({http, status:incoming?.statusCode}) === true; };
     const disconnected = () => { outgoing.destroy(); incoming?.destroy(); finish(); };
     const failed = error => { if (finished) return;
+      if (!incoming && canSwitch()) {
+        finish({fallback:true}); outgoing.destroy(); return;
+      }
       if (reportFailure(false) && !res.headersSent && !res.destroyed && !req.aborted && Date.now() < deadline) {
         finish({retry:true}); outgoing.destroy(); incoming?.destroy(); return;
       }
@@ -386,13 +410,23 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
     };
     res.on('close', disconnected);
     outgoing.on('error', () => { if (!finished) failed(fail(502, 'Upstream connection failed', 'api_error')); });
+    if (canSwitch()) outgoing.once('socket', socket => {
+      if (finished || !socket.connecting) return;
+      // Bound the initial DNS/TCP/TLS wait, not model generation or SSE reads.
+      connectTimer = setTimeout(() => failed(fail(504, 'Upstream connect timeout', 'timeout_error')), Math.min(8000, idleTimeoutMs));
+      socket.once('secureConnect', () => clearTimeout(connectTimer));
+    });
     outgoing.setTimeout(idleTimeoutMs, () => failed(fail(504, 'Upstream idle timeout', 'timeout_error')));
     timer = setTimeout(() => failed(deadlineError()), Math.max(1, deadline - Date.now()));
     outgoing.on('response', upstream => {
+      clearTimeout(connectTimer);
       incoming = upstream;
+      if (finished) { upstream.destroy(); return; }
+      if (unavailableStatus(upstream.statusCode) && canSwitch()) {
+        finish({fallback:true}); upstream.destroy(); outgoing.destroy(); return;
+      }
       onStatus(upstream.statusCode);
       upstream.once('aborted', () => { if (!finished) markError(fail(502, 'Upstream response interrupted', 'api_error')); });
-      if (finished) { upstream.destroy(); return; }
       // Never follow redirects or expose their internal Location target.
       if (upstream.statusCode >= 300 && upstream.statusCode < 400) { failed(fail(502, 'Upstream redirect rejected', 'api_error')); return; }
       if (upstream.statusCode >= 400 && reportFailure(true) && Date.now() < deadline && !res.destroyed && !req.aborted) {
@@ -477,8 +511,13 @@ function proxy(req, res, target, body, route, group, key, protocol, config, anth
         finish();
       });
     });
-    outgoing.end(body);
+    outgoing.end(wireBody);
   });
+  const result = await dispatch(target);
+  // Both origins represent the same logical upstream: preserve model, key,
+  // request ID, compression and accounting before considering pool rotation.
+  if (result?.fallback && !res.destroyed && !req.aborted) return dispatch(backup);
+  return result;
 }
 
 function compileState(input, previous) {
@@ -822,11 +861,11 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         owner, model, instructionsEcho, markError, replay, replayScope, replayAffinity,
         meteredRequestId:meteredChat ? requestId : undefined,
         onTerminalChatUsage:meteredChat ? usage => { terminalChatUsage = usage; } : undefined,
-        onDispatch: () => {
+        onDispatch: bytes => {
           if (attempt === 0) affinitySelection?.commit();
           else if (affinitySelection) mergedAffinity.advance({owner, scope:protocol, idempotencyKey:req.headers['idempotency-key'], from:routeFingerprint(attempts[attempt-1],group,key), to:fingerprint});
           dispatched = true;
-          upstreamBytes = body?.length ?? 0;
+          upstreamBytes = bytes;
           upstreamStatus = undefined;
         },
         onStatus: status => { upstreamStatus = status; },

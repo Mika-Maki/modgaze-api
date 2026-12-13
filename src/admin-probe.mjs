@@ -5,6 +5,7 @@ import { secretRedactor } from './secrets.mjs';
 import { cleanResponseJSON } from './response-privacy.mjs';
 import { catalogHeaders, catalogURL } from './admin-discovery.mjs';
 import { availableRoutes, isMergedGroup } from './merged-group.mjs';
+import { encodeUpstreamBody, fetchWithFallback, getUpstreamFallbacks } from './request-compression.mjs';
 
 async function readLimited(response, limit, { requireComplete = false } = {}) {
   const reader = response.body?.getReader();
@@ -100,7 +101,8 @@ export function createGroupTest({ store }) {
       const [path, payload] = probeRequest(protocol, model.upstreamModel ?? model.id, body);
       endpoint = probeURL(route.baseURL, path, protocol);
       headers['content-type'] = 'application/json';
-      requestInit = { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'manual', signal: AbortSignal.timeout(30000) };
+      const wireBody = await encodeUpstreamBody(JSON.stringify(payload), headers, resolvedRoute, resolvedGroup, snapshot.resolved.zstdRequestOrigins);
+      requestInit = { method: 'POST', headers, body: wireBody, redirect: 'manual', signal: AbortSignal.timeout(30000) };
     }
     const credentials = snapshot.resolved.groups.flatMap(group => [
       group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []),
@@ -111,7 +113,7 @@ export function createGroupTest({ store }) {
     const redact = secretRedactor(credentials);
     const started = Date.now();
     let response;
-    try { response = await fetch(endpoint, requestInit); }
+    try { response = await fetchWithFallback(fetch, endpoint, requestInit, getUpstreamFallbacks(snapshot.resolved)); }
     catch (error) {
       const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
       return { ok: false, status: 0, latencyMs: Date.now() - started, error: timedOut ? '请求超时（30s）' : '上游连接失败', protocol, baseURL: route.baseURL, mode };
@@ -127,7 +129,9 @@ export function createGroupTest({ store }) {
 
 // An administrator explicitly selects these paid calls. Never follow redirects,
 // try arbitrary URLs/credentials or persist guesses based on an HTTP status.
-export async function probeModelProtocols(group, body, { fetchImpl = fetch, signal } = {}) {
+export async function probeModelProtocols(group, body, options = {}) {
+  const { fetchImpl = fetch, signal, zstdRequestOrigins } = options;
+  const upstreamFallbacks = getUpstreamFallbacks(options);
   if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['model','upstreamModel','protocols','upstreamIds'].includes(k))) throw httpError(400, '仅接受模型 ID、待实测的协议和共享上游绑定');
   const validName = x => typeof x === 'string' && x.length > 0 && x.length <= 200 && !/[\s\x00-\x1f\x7f]/.test(x);
   if (!validName(body.model) || (body.upstreamModel !== undefined && !validName(body.upstreamModel))) throw httpError(400, '请填写有效模型 ID');
@@ -150,17 +154,20 @@ export async function probeModelProtocols(group, body, { fetchImpl = fetch, sign
     if (!key) throw httpError(400, '未配置上游 Key，不会用客户端 Key 实测');
     const headers = { ...catalogHeaders(protocol, route.auth, key, route), 'content-type': 'application/json' };
     const [path, payload] = probeRequest(protocol, model, { prompt: protocol === 'images' ? 'A small plain blue circle.' : 'Hi', maxTokens: 16 });
-    return { protocol, endpoint: probeURL(route.baseURL, path, protocol), headers, payload };
+    return { protocol, route, endpoint: probeURL(route.baseURL, path, protocol), headers, payload };
   });
   const results = [];
   const deadline = AbortSignal.timeout(60000);
   const bounded = signal ? AbortSignal.any([deadline, signal]) : deadline;
-  for (const { protocol, endpoint, headers, payload } of tests) {
+  for (const { protocol, route, endpoint, headers, payload } of tests) {
     const unknown = (status, message) => ({ protocol, status, state: 'unknown', message });
     if (bounded.aborted) { results.push(unknown(0, '已取消或超时，未继续实测')); continue; }
     let status = 0;
     try {
-      const response = await fetchImpl(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'manual', signal: bounded });
+      const wireBody = await encodeUpstreamBody(JSON.stringify(payload), headers, route, group, zstdRequestOrigins);
+      const response = await fetchWithFallback(fetchImpl, endpoint, {
+        method: 'POST', headers, body: wireBody, redirect: 'manual', signal: bounded,
+      }, upstreamFallbacks);
       status = response.status;
       if (!response.ok) { await response.body?.cancel().catch(() => {}); results.push(unknown(response.status, '上游返回 HTTP ' + response.status + '，未确认支持')); continue; }
       const value = JSON.parse(await readLimited(response, protocol === 'images' ? 8 * 1024 * 1024 : 512 * 1024, { requireComplete: true }));

@@ -1,6 +1,6 @@
 import {
   readableError, parseEditableJson, ADMIN_RATE_LIMIT_DEFAULTS, $, $$, icon, esc, app, api, closeModal, toast, findGroup, findKey, PROTOCOLS,
-  PROTOCOL_LABEL, PROTOCOL_AUTH, showTestResult, setTestLoading,
+  PROTOCOL_LABEL, PROTOCOL_AUTH, showTestResult, setTestLoading, readZstdRequest,
 } from './core.js';
 import { loadState } from './data.js';
 import { enterApp, showAuth } from './auth.js';
@@ -244,6 +244,7 @@ export async function handleSubmit(event) {
         routes, models, label: value(fd, 'label') || '默认密钥',
         expiresAt: newKeyExpiryFromForm(fd, form), tokenLimits: keyTokenLimitsFromForm(fd), ...billingLimitsPatch(fd),
         rateLimits: groupRateLimitsFromForm(fd),
+        zstdRequest: readZstdRequest(form),
       };
       if (merged) { body.type = 'merged'; body.upstreams = readPool(form); delete body.routes; delete body.upstreamApiKey; }
       const result = await api('/api/groups', { method: 'POST', body });
@@ -262,6 +263,7 @@ export async function handleSubmit(event) {
         newId: value(fd, 'newId'), name: value(fd, 'name'),
         enabled: Boolean(form.querySelector('[name="enabled"]')?.checked),
         rateLimits: groupRateLimitsFromForm(fd),
+        zstdRequest: readZstdRequest(form),
       };
       if (!body.newId) throw fieldError('newId', '分组 ID 不能为空');
       if (form.dataset.groupType === 'merged') body.upstreams = readPool(form);
@@ -270,6 +272,15 @@ export async function handleSubmit(event) {
       const refreshed = await loadState({ renderPage: false });
       if (refreshed !== false) navigate('#/groups/' + encodeURIComponent(result.group.id) + '/overview');
       toast('分组信息已保存');
+    });
+    return;
+  }
+  if (kind === 'group-zstd') {
+    await withForm(form, async () => {
+      const zstdRequest = readZstdRequest(form);
+      await api('/api/groups/' + encodeURIComponent(form.dataset.group), { method: 'PATCH', body: { zstdRequest } });
+      await loadState();
+      toast('分组请求压缩设置已保存');
     });
     return;
   }
@@ -311,7 +322,7 @@ export async function handleSubmit(event) {
       const modelId = form.dataset.modelId;
       const baseURL = value(fd, 'baseURL');
       if (!baseURL) throw fieldError('baseURL', 'Base URL 不能为空');
-      const body = { baseURL, auth: value(fd, 'auth') || PROTOCOL_AUTH[protocol] };
+      const body = { baseURL, auth: value(fd, 'auth') || PROTOCOL_AUTH[protocol], zstdRequest: readZstdRequest(form) };
       const key = value(fd, 'upstreamApiKey');
       if (key) body.upstreamApiKey = key;
       if (form.querySelector('[name="clearKey"]')?.checked) body.upstreamApiKey = null;
@@ -361,9 +372,10 @@ export async function handleSubmit(event) {
         const key = value(fd, 'route_' + protocol + '_key');
         const auth = value(fd, 'route_' + protocol + '_auth') || PROTOCOL_AUTH[protocol];
         if (clear) { routes[protocol] = null; continue; }
-        if (!baseURL && !key) continue;
+        const zstdRequest = readZstdRequest(form, 'route_' + protocol + '_');
+        if (!baseURL && !key && !zstdRequest) continue;
         const existingRoute = existingModel?.routes?.[protocol];
-        const route = { baseURL: baseURL || existingRoute?.baseURL, auth };
+        const route = { baseURL: baseURL || existingRoute?.baseURL, auth, zstdRequest };
         if (!route.baseURL) throw new Error(PROTOCOL_LABEL[protocol] + ' 路由覆盖缺少 Base URL');
         if (key) route.upstreamApiKey = key;
         routes[protocol] = route;

@@ -149,17 +149,17 @@ export API_KEY
 curl --fail-with-body -sS http://127.0.0.1:8787/v1/models \
   -H "Authorization: Bearer $API_KEY"
 
-# 适用于已导入的 aresapi Responses key；不要用 Chat-only key 调用。
+# 使用已配置 Responses 路由的分组 Key。
 curl --fail-with-body -N http://127.0.0.1:8787/v1/responses \
   -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"your-responses-model","input":"你好","reasoning":{"effort":"high"},"stream":true}'
 
-# 适用于已导入的 aihub-grok Chat key。
+# 使用已配置 Chat Completions 路由的分组 Key。
 curl --fail-with-body -N http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"your-chat-model","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"high","stream":true}'
 
-# 适用于已导入的 deepseek-official Messages key。
+# 使用已配置 Messages 路由的分组 Key。
 curl --fail-with-body -N http://127.0.0.1:8787/v1/messages \
   -H "x-api-key: $API_KEY" -H 'anthropic-version: 2023-06-01' \
   -H 'Content-Type: application/json' \
@@ -211,6 +211,51 @@ npm run service:restart
 
 ## 服务端配置
 
+### 上游请求压缩
+
+Zstandard 请求压缩默认关闭。请先确认上游接受 `Content-Encoding: zstd`，并使用提供 `zlib.zstdCompress` 的 Node.js。打开管理台的「上游分组 → 概览 → 上游请求压缩」设置分组默认值。等级可选 **1–22**，开启时默认为 **3**。较低等级通常耗用更少的 CPU，较高等级可能进一步缩小请求体，也会增加压缩时间和内存开销。
+
+普通分组在「路由」中按协议设置，模型独立路由在「编辑模型 → 高级配置」中设置。[共享上游池](docs/merged-groups.md)在「管理共享池」中逐项设置。每个上游都可以选择「跟随分组」「开启」或「关闭」，相同域名下的上游也可使用不同等级。保存后立即生效。
+
+例如，以下分组的 Responses 路由跟随分组使用 3 级，Chat 路由单独使用 1 级，Messages 路由发送普通 JSON。
+
+```json
+{
+  "id": "example",
+  "apiKeys": [{"env": "LOCAL_ROUTER_KEY"}],
+  "upstreamApiKey": {"env": "PROVIDER_KEY"},
+  "zstdRequest": {"enabled": true, "level": 3},
+  "routes": {
+    "responses": {"baseURL": "https://models.example.com/v1"},
+    "chat": {"baseURL": "https://models.example.com/v1", "zstdRequest": {"enabled": true, "level": 1}},
+    "messages": {"baseURL": "https://models.example.com/v1", "zstdRequest": {"enabled": false}}
+  },
+  "models": [{"id": "example-model"}]
+}
+```
+
+配置文件中，在分组、协议路由、模型独立路由或池项上设置 `zstdRequest`。路由或池项省略此字段时继承分组。模型独立路由会替换原协议路由，直接继承分组默认值。通过管理 API 更新时，省略字段保留原设置，传 `"zstdRequest": null` 清除该层设置。修改开关会保留已选等级。
+
+客户端仍向路由器提交普通 JSON。路由器应用模型参数后压缩最终正文。共享池换到另一上游时按新上游的设置重新编码。管理台的直连生成测试、协议实测遵循相同设置。无正文的请求省略压缩头。
+
+### 上游备用入口
+
+在 `config/local.json` 顶层配置 `upstreamFallbacks`，为同一服务指定备用入口。主备映射独立于压缩开关。两端填写完整的 HTTPS 源，省略路径和末尾斜杠，且只允许单向切换。**备用入口会收到同一份请求正文和凭据**，请仅配置可信、可共享凭据的入口。
+
+```json
+{
+  "upstreamFallbacks": {
+    "https://primary.example.com": "https://backup.example.com"
+  }
+}
+```
+
+每次请求从主站开始。在总超时预算内，连接失败、收到响应头前的网络错误或上游超时，以及 HTTP 500、502、503、504、520–526、530 会触发一次备用请求。路由沿用原路径、查询参数、凭据和编码后的正文。用户取消、HTTP 4xx 和已开始返回的响应均不触发主备切换。若主站已处理请求却在响应前断连，重发可能产生重复用量。共享池的候选切换规则独立运行。管理台模型目录查询和模型测试也使用主备映射。
+
+旧配置中的 `zstdRequestOrigins` 仍可为没有显式设置的上游按 HTTPS 源启用 3 级压缩。`zstdRequestFallbacks` 仍要求主备都列在旧列表中。迁移时可将映射改名为 `upstreamFallbacks`，两种映射只能保留一种。
+
+### 分组与路由
+
 config/local.json 的 groups 按真实 key 合并。每组 apiKeys 决定哪些凭证能访问它，routes 决定协议目标；models 限定模型集合。model.routes 可覆盖组路由以支持相同 key 下不同模型的目标。baseURL 只能在服务端配置，不出现在模型发现响应。
 
 ~~~json
@@ -251,13 +296,14 @@ baseURL 使用 API 前缀而不是完整端点：/v1 不再重复追加；根域
 
 **这是原生协议路由，不进行格式互译。** `supportedProtocols` 缺省时继承实际配置的路由；显式数组只允许其中同时有路由的协议，`[]` 不允许任何协议。只有模型声明并不会创建上游路由。
 
-未知 key=401，未授权模型=404，非法 JSON/路由参数=400，请求体接收超时=408，请求体超限=413，不支持压缩请求体=415，连接失败=502，未开始响应前的超时=504。流已经开始后发生异常会断开，不伪造成功结束帧。上游错误状态、错误正文、Retry-After、限流头原样返回；因此上游正文自己包含的域名等信息并不被路由器审查/清洗。
+未知 key=401，未授权模型=404，非法 JSON/路由参数=400，请求体接收超时=408，请求体超限=413，客户端提交压缩请求体=415，连接失败=502，未开始响应前的超时=504。流已经开始后发生异常会断开，不伪造成功结束帧。上游错误状态、错误正文、Retry-After、限流头原样返回；因此上游正文自己包含的域名等信息并不被路由器审查/清洗。
 
-普通分组保持单次转发；MergedGroup 在已配置的候选池内执行顺序故障切换，流已开始后不重放。Responses 资源归属及执行结果不确定的幂等重试保持原路由。上游重定向不被跟随。路由绑定 loopback；管理台只绑定 loopback 且需要登录，不开放任意 URL 转发，不自动读取/跟随客户端传入的 base_url。默认无 CORS，仅面向本地后端/SDK。非流式请求正文在内存中受限缓冲，流式响应不整段缓存。文件上传、Realtime/WebSocket、跨协议转换和本地持久对话库不在当前接口范围内。
+普通分组默认单次转发。配置了[备用入口](#上游备用入口)的上游可在同一服务内切换一次。MergedGroup 还可在候选池内顺序切换，流已开始后不重放。Responses 资源归属及执行结果不确定的幂等重试保持原路由。上游重定向不被跟随。路由绑定 loopback；管理台只绑定 loopback 且需要登录，不开放任意 URL 转发，不自动读取/跟随客户端传入的 base_url。默认无 CORS，仅面向本地后端/SDK。非流式请求正文在内存中受限缓冲，流式响应不整段缓存。文件上传、Realtime/WebSocket、跨协议转换和本地持久对话库不在当前接口范围内。
 
 ## 文件
 
 - src/router.mjs：配置校验、key 分组、模型发现、原生协议代理、热重载与指标回调。
+- `src/request-compression.mjs` 负责 Zstd 请求压缩、配置校验与上游备用入口选择。
 - src/server.mjs：私密配置加载、环境 key 引用、路由 + 管理台启动/退出。
 - src/config.mjs：配置读取、原子写入、备份、权限与秘密引用校验。
 - src/admin.mjs：管理台装配层：选项、运行时状态、会话/鉴权、请求校验与分发。
@@ -279,6 +325,7 @@ baseURL 使用 API 前缀而不是完整端点：/v1 不再重复追加；根域
 - scripts/virtual-keys.mjs：为现有配置批量生成虚拟 Key。
 - public/index.html、public/styles.css、public/assets/app.js、public/assets/js/*：无外部依赖的 WebUI。
 - test/router.test.mjs、test/virtual-keys.test.mjs、test/regressions.test.mjs：路由与脱敏回归。
+- `test/request-compression.test.mjs` 验证请求编码、分组与上游设置、热重载和主备切换。
 - test/admin-auth.test.mjs、test/admin.test.mjs：密码哈希、登录/CSRF、管理 CRUD、备份、上游测试回归。
 - .github/workflows/ci.yml：GitHub Actions 流水线，在 Node 22/24/26 上执行 npm test。
 - docs/https.md：HTTPS/TLS 配置教程（证书生成、监听配置、客户端信任、管理台 TLS）。

@@ -1,8 +1,10 @@
-import {api, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH} from './core.js';
+import {api, esc, zstdRequestFields, readZstdRequest, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH} from './core.js';
 
 function row(u = {}, discover = true) {
   const input = (field, title, val, required = false) => '<label class="field">' + title + '<input class="input" data-field="' + field + '" value="' + esc(val || '') + '"' + (required ? ' required' : '') + (field === 'id' && u.id ? ' readonly' : '') + '></label>';
-  return '<fieldset data-pool-row class="form-grid two"><legend>上游</legend>' + input('id','上游 ID',u.id,true) + input('name','名称',u.name) + input('baseURL','Base URL',u.baseURL,true) + input('project','OpenAI Project（留空清除）',u.project) + input('organization','OpenAI Organization（留空清除）',u.organization) + '<label class="field">协议<select class="select" data-field="protocol">' + PROTOCOLS.map(p => '<option value="' + p + '"' + (u.protocol === p ? ' selected' : '') + '>' + PROTOCOL_LABEL[p] + '</option>').join('') + '</select></label>' + '<label class="field">鉴权<select class="select" data-field="auth">' + ['', 'bearer','x-api-key','x-goog-api-key'].map(a => '<option value="' + a + '"' + (a && a === u.auth && a !== PROTOCOL_AUTH[u.protocol] ? ' selected' : '') + '>' + (a || '跟随协议') + '</option>').join('') + '</select></label><label class="checkbox-row"><input type="checkbox" data-field="enabled"' + (u.enabled !== false ? ' checked' : '') + '> 启用上游</label>' + (u.apiKeys || []).map(k => '<label class="checkbox-row"><input type="checkbox" data-keep-key value="' + esc(k.id) + '" checked> 保留 ' + esc(k.masked) + '</label>').join('') + '<label class="field span-2">新增 API Key（每行一个）<textarea class="textarea" autocomplete="off" data-field="keys"></textarea></label>' + (discover ? '<button class="btn" type="button" data-pool-discover>获取此 Provider 模型</button><div class="field span-2" data-pool-catalog></div>' : '') + '<button class="btn" type="button" data-remove-upstream>移除上游</button></fieldset>';
+  return '<fieldset data-pool-row class="form-grid two"><legend>上游</legend>' + input('id','上游 ID',u.id,true) + input('name','名称',u.name) + input('baseURL','Base URL',u.baseURL,true) + input('project','OpenAI Project（留空清除）',u.project) + input('organization','OpenAI Organization（留空清除）',u.organization) + '<label class="field">协议<select class="select" data-field="protocol">' + PROTOCOLS.map(p => '<option value="' + p + '"' + (u.protocol === p ? ' selected' : '') + '>' + PROTOCOL_LABEL[p] + '</option>').join('') + '</select></label>' + '<label class="field">鉴权<select class="select" data-field="auth">' + ['', 'bearer','x-api-key','x-goog-api-key'].map(a => '<option value="' + a + '"' + (a && a === u.auth && a !== PROTOCOL_AUTH[u.protocol] ? ' selected' : '') + '>' + (a || '跟随协议') + '</option>').join('') + '</select></label><label class="checkbox-row"><input type="checkbox" data-field="enabled"' + (u.enabled !== false ? ' checked' : '') + '> 启用上游</label>' +
+    zstdRequestFields(u.zstdRequest, { override: true, prefix: 'pool_' }) +
+    (u.apiKeys || []).map(k => '<label class="checkbox-row"><input type="checkbox" data-keep-key value="' + esc(k.id) + '" checked> 保留 ' + esc(k.masked) + '</label>').join('') + '<label class="field span-2">新增 API Key（每行一个）<textarea class="textarea" autocomplete="off" data-field="keys"></textarea></label>' + (discover ? '<button class="btn" type="button" data-pool-discover>获取此 Provider 模型</button><div class="field span-2" data-pool-catalog></div>' : '') + '<button class="btn" type="button" data-remove-upstream>移除上游</button></fieldset>';
 }
 export function poolEditor(upstreams) {
   return '<section class="field span-2" data-pool-editor><label>共享上游池</label><div data-pool-rows>' + (upstreams || [{}]).map(u => row(u, !upstreams)).join('') + '</div><button class="btn" type="button" data-add-upstream>添加上游</button></section>';
@@ -16,7 +18,13 @@ export function mountPool(form) {
   const type = form.querySelector('[name="type"]');
   if (!type) return;
   const fields = ['baseURL','protocols','upstreamApiKey','autoDiscover'].map(n => form.querySelector('[name="' + n + '"]').closest('.field')).concat(form.querySelector('[data-discovery-preview]'));
-  function toggle(el, enabled) { el.style.display = enabled ? '' : 'none'; for (const c of el.querySelectorAll('input,select,textarea,button')) c.disabled = !enabled; }
+  function toggle(el, enabled) {
+    el.style.display = enabled ? '' : 'none';
+    for (const control of el.querySelectorAll('input,select,textarea,button')) {
+      control.disabled = !enabled || (control.hasAttribute('data-zstd-level') &&
+        control.closest('[data-zstd-fields]').querySelector('[data-zstd-mode]').value !== 'on');
+    }
+  }
   function update() { const merged = type.value === 'merged'; toggle(pool,merged); fields.forEach(el => toggle(el,!merged)); }
   type.addEventListener('change', update); update();
   mountDraftPoolDiscovery(form, pool);
@@ -26,7 +34,12 @@ export function readPool(form) {
     const get = n => r.querySelector('[data-field="' + n + '"]')?.value.trim();
     const apiKeys = [...Array.from(r.querySelectorAll('[data-keep-key]:checked'), c => ({id:c.value})), ...get('keys').split(/\r?\n/).map(s => s.trim()).filter(Boolean)];
     if (!apiKeys.length) throw new Error('每个上游至少需要一个 API Key');
-    return {id:get('id'), name:get('name'), protocol:get('protocol'), baseURL:get('baseURL'), project:get('project'), organization:get('organization'), auth:get('auth') || PROTOCOL_AUTH[get('protocol')], enabled:r.querySelector('[data-field="enabled"]').checked, apiKeys};
+    return {
+      id: get('id'), name: get('name'), protocol: get('protocol'), baseURL: get('baseURL'),
+      project: get('project'), organization: get('organization'), auth: get('auth') || PROTOCOL_AUTH[get('protocol')],
+      enabled: r.querySelector('[data-field="enabled"]').checked, apiKeys,
+      zstdRequest: readZstdRequest(r, 'pool_'),
+    };
   });
   if (!upstreams.length) throw new Error('至少添加一个上游');
   return upstreams;

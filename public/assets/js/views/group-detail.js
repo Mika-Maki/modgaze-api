@@ -1,4 +1,4 @@
-import { canCreateVirtualKey, hasActiveAccessKey, directKeyHint, formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
+import { zstdRequestFields, zstdRequestLabel, canCreateVirtualKey, hasActiveAccessKey, directKeyHint, formatRateLimit, groupRateLimitFields, $, $$, icon, esc, PROTOCOLS, PROTOCOL_LABEL, PROTOCOL_AUTH, PROTOCOL_PATH, AUDIT_LABELS, app, nf, fmtNum, fmtMs, fmtBytes, fmtPercent, fmtDuration, fmtTime, timeAgo, statusClass, protoBadge, protoBadges, groupAccent, routerBase, routerV1, findGroup, findKey, groupRequestStats, renderGroupTokenUsage, summary, settings, runtime, api, applyTheme, toggleTheme, updateChrome, setUnauthorizedHandler, emptyState, toast, dismissToast, openModal, closeModal, confirmModal, showTestResult, setTestLoading, copyToClipboard, copyEndpoint, downloadText, applyKeyReveals } from "../core.js";
 /* ---------------- group detail ---------------- */
 function renderGroupDetailPage() {
   const group = findGroup(app.route.id);
@@ -35,7 +35,7 @@ function groupOverviewTab(group, stats) {
   const routes = group.routes || {};
   const routeList = PROTOCOLS.filter(function (protocol) { return routes[protocol]; }).map(function (protocol) {
     const route = routes[protocol];
-    return '<div class="route-item"><span class="route-proto">' + protoBadge(protocol) + '</span><span class="route-copy"><code>' + esc(route.baseURL) + '</code><span>' + esc(route.auth) + (route.key ? ' · 路由级 Key ' + esc(route.key.masked) : '') + '</span></span><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '">' + icon('edit') + '</button></div>';
+    return '<div class="route-item"><span class="route-proto">' + protoBadge(protocol) + '</span><span class="route-copy"><code>' + esc(route.baseURL) + '</code><span>' + esc(route.auth) + (route.key ? ' · 路由级 Key ' + esc(route.key.masked) : '') + ' · ' + esc(zstdRequestLabel(route, group)) + '</span></span><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '">' + icon('edit') + '</button></div>';
   }).join('');
   const errorRate = stats.requests ? ((stats.errors / stats.requests) * 100).toFixed(1) + '%' : '0%';
   return '<div class="overview-grid"><div class="settings-stack">' +
@@ -46,6 +46,7 @@ function groupOverviewTab(group, stats) {
     '<div class="flex items-center justify-between mt-2"><span class="field-hint">配置文件权限 0600；接口永不回显完整上游 Key。</span>' + (upstream ? '<button class="btn btn-sm btn-ghost" data-action="clear-upstream-key" data-group="' + esc(group.id) + '">清除上游 Key</button>' : '') + '</div></div></section>' +
     '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">协议路由</h2><p class="panel-sub">分组级上游目标</p></div><a class="btn btn-sm btn-ghost" href="#/groups/' + encodeURIComponent(group.id) + '/routes">管理路由 ' + icon('chevron-right') + '</a></div>' +
     '<div class="panel-body">' + (routeList ? '<div class="route-list">' + routeList + '</div>' : emptyState('还没有协议路由', '至少配置一个 chat / responses / messages 路由后，分组才能转发请求。', 'link', '添加路由', 'edit-route', { group: group.id, protocol: group.protocols[0] || 'chat' })) + '</div></section>') +
+    groupCompressionPanel(group) +
     '</div><div class="settings-stack">' +
     groupLimitsPanel(group) +
     groupTokenPanel(group) +
@@ -58,6 +59,15 @@ function groupTokenPanel(group) {
   return '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">Token 用量</h2><p class="panel-sub">按分组 ID 累计，改名后重新统计 · 仅统计上游已返回的用量</p></div><span class="badge badge-cyan">' + icon('activity') + ' ledger</span></div><div class="panel-body" data-group-token-panel="' + esc(group.id) + '">' + renderGroupTokenUsage(group.id) + '</div></section>';
 }
 
+function groupCompressionPanel(group) {
+  return '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">上游请求压缩</h2>' +
+    '<p class="panel-sub">仅对支持 Zstd 的上游开启。单独设置的路由和池项优先。</p></div></div>' +
+    '<div class="panel-body"><form class="settings-form" data-form="group-zstd" data-group="' + esc(group.id) + '">' +
+    zstdRequestFields(group.zstdRequest) +
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-primary" type="submit">' +
+    icon('check') + ' 保存压缩设置</button></div></form></div></section>';
+}
+
 function groupLimitsPanel(group) {
   const limits = group.rateLimits || {};
   return '<section class="panel"><div class="panel-head"><div><h2 class="panel-title">分组 API 限流</h2><p class="panel-sub">同组所有 Key 共享，保存后热生效，无需重启。</p></div><span class="badge badge-green">热生效</span></div><div class="panel-body">' +
@@ -68,13 +78,13 @@ function groupLimitsPanel(group) {
 }
 
 function groupRoutesTab(group) {
-  if (group.type === 'merged') return '<section class="panel"><div class="panel-head"><h2>MergedGroup · 共享上游池</h2><button class="btn btn-sm" data-action="edit-group" data-group="' + esc(group.id) + '">管理共享池</button></div><div class="panel-body"><p>' + group.upstreams.length + ' 个上游 · ' + group.upstreams.reduce((n,u)=>n+u.apiKeys.length,0) + ' 个 Key</p>' + group.upstreams.map(u => '<div class="route-item">' + protoBadge(u.protocol) + '<span class="route-copy"><b>' + esc(u.name || u.id) + '</b><code>' + esc(u.baseURL) + '</code></span><span>' + (u.enabled === false ? '停用' : '启用') + ' · ' + u.apiKeys.length + ' 个 Key</span></div>').join('') + '</div></section>';
+  if (group.type === 'merged') return '<section class="panel"><div class="panel-head"><h2>MergedGroup · 共享上游池</h2><button class="btn btn-sm" data-action="edit-group" data-group="' + esc(group.id) + '">管理共享池</button></div><div class="panel-body"><p>' + group.upstreams.length + ' 个上游 · ' + group.upstreams.reduce((n,u)=>n+u.apiKeys.length,0) + ' 个 Key</p>' + group.upstreams.map(u => '<div class="route-item">' + protoBadge(u.protocol) + '<span class="route-copy"><b>' + esc(u.name || u.id) + '</b><code>' + esc(u.baseURL) + '</code><span>' + esc(zstdRequestLabel(u, group)) + '</span></span><span>' + (u.enabled === false ? '停用' : '启用') + ' · ' + u.apiKeys.length + ' 个 Key</span></div>').join('') + '</div></section>';
   const cards = PROTOCOLS.map(function (protocol) {
     const route = group.routes ? group.routes[protocol] : null;
     if (!route) {
       return '<div class="route-card unset"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge">未配置</span></div><div class="route-empty-copy">该分组目前不能通过 ' + PROTOCOL_LABEL[protocol] + ' 协议转发。添加后，使用此分组虚拟 Key 的客户端即可调用。</div><div class="route-card-foot"><span class="field-hint">' + ('POST ' + PROTOCOL_PATH[protocol]) + '</span><button class="btn btn-sm" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '">' + icon('plus') + ' 添加</button></div></div>';
     }
-    return '<div class="route-card"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge badge-green">' + icon('check') + ' 已配置</span></div><div><div class="field-label" style="margin-bottom:3px">Base URL</div><code>' + esc(route.baseURL) + '</code></div><div class="route-card-meta"><span class="badge">' + esc(route.auth) + '</span>' + (route.key ? '<span class="badge badge-purple">' + icon('key') + ' 路由级 Key</span>' : '<span class="badge">使用分组 Key</span>') + '</div><div class="route-card-foot"><span class="field-hint">' + esc(route.auth || PROTOCOL_AUTH[protocol]) + ' 鉴权</span><div class="card-actions"><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="编辑">' + icon('edit') + '</button><button class="icon-btn" data-action="delete-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="删除">' + icon('trash') + '</button></div></div></div>';
+    return '<div class="route-card"><div class="route-card-head">' + protoBadge(protocol) + '<span class="badge badge-green">' + icon('check') + ' 已配置</span></div><div><div class="field-label" style="margin-bottom:3px">Base URL</div><code>' + esc(route.baseURL) + '</code></div><div class="route-card-meta"><span class="badge">' + esc(route.auth) + '</span><span>' + esc(zstdRequestLabel(route, group)) + '</span>' + (route.key ? '<span class="badge badge-purple">' + icon('key') + ' 路由级 Key</span>' : '<span class="badge">使用分组 Key</span>') + '</div><div class="route-card-foot"><span class="field-hint">' + esc(route.auth || PROTOCOL_AUTH[protocol]) + ' 鉴权</span><div class="card-actions"><button class="icon-btn" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="编辑">' + icon('edit') + '</button><button class="icon-btn" data-action="delete-route" data-group="' + esc(group.id) + '" data-protocol="' + protocol + '" title="删除">' + icon('trash') + '</button></div></div></div>';
   }).join('');
   return '<div class="panel-head" style="padding:0 0 14px"><div><h2 class="panel-title">分组级路由</h2><p class="panel-sub">模型可以再覆盖这些目标，优先级：模型路由 &gt; 分组路由</p></div><div class="panel-actions"><button class="btn btn-sm btn-primary" data-action="edit-route" data-group="' + esc(group.id) + '" data-protocol="' + esc((group.protocols || ['chat'])[0]) + '">' + icon('plus') + ' 添加 / 编辑路由</button></div></div>' +
     '<div class="route-grid">' + cards + '</div>' +

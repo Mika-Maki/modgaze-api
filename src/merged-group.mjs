@@ -1,5 +1,6 @@
 // Shared routing semantics for runtime, configuration validation and admin tools.
-// Pool credentials belong to their URL; they are never tried against another host.
+// Each pool entry has its own credentials. Only an explicitly configured
+// alternate origin for the same service can reuse them during failover.
 export const isMergedGroup = group => group?.type === 'merged';
 
 export function poolEntries(group, model, protocol) {
@@ -18,6 +19,7 @@ export function availableRoutes(model, group, protocol, { ignoreSupported = fals
   }
   return poolEntries(group, model, protocol).flatMap(upstream => (upstream.apiKeys ?? []).map(key => ({
     baseURL: upstream.baseURL,
+    ...(upstream.zstdRequest ? { zstdRequest: upstream.zstdRequest } : {}),
     ...(upstream.auth ? { auth: upstream.auth } : {}),
     ...(upstream.project ? { project: upstream.project } : {}),
     ...(upstream.organization ? { organization: upstream.organization } : {}),

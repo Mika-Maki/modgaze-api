@@ -3,7 +3,7 @@ import { PROTOCOLS } from './router.mjs';
 import {
   assertGroupId, assertLabel, assertNote, findKeyEntry, groupById, httpError,
   normalizeModel, normalizeRoute, normalizeSecret, normalizeUpstreams, recordKeyMeta, removeKeyMeta,
-  resolvedGroupById, sanitizeGroup, setKeyLabel,
+  resolvedGroupById, sanitizeGroup, setKeyLabel, updateZstdRequest,
 } from './admin-store.mjs';
 import { addAccessKey, addGeneratedVirtualKey, assertProtocol, keyCount, modelFrom, setBillingLimits } from './admin-keys.mjs';
 import { normalizeGroupRateLimits } from './rate-limit.mjs';
@@ -12,6 +12,7 @@ import { normalizeTokenLimits, groupUsageIdentity } from './token-usage.mjs';
 import { discoverUpstreamModels } from './admin-discovery.mjs';
 import { probeModelProtocols } from './admin-probe.mjs';
 import { isMergedGroup, poolEntries } from './merged-group.mjs';
+import { getUpstreamFallbacks } from './request-compression.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -53,6 +54,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         models: [],
         rateLimits: normalizeGroupRateLimits(body.rateLimits),
       };
+      updateZstdRequest(group, body.zstdRequest);
       for (const [protocol, route] of Object.entries(body.routes ?? {})) {
         assertProtocol(protocol);
         if (route === null) continue;
@@ -84,7 +86,10 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
     if (parts.length === 3 && id === 'discover' && method === 'POST') {
       const body = await readJson(req, 16 * 1024);
       const route = normalizeRoute({baseURL:body.baseURL, auth:body.auth, project:body.project, organization:body.organization});
-      const result = await discoverUpstreamModels(body, {routeAuth:route.auth, routeContext:route});
+      const { resolved } = await store.readVersioned();
+      const result = await discoverUpstreamModels(body, {
+        routeAuth: route.auth, routeContext: route, upstreamFallbacks: getUpstreamFallbacks(resolved),
+      });
       sendJson(res, 200, { ok: true, ...result });
       return;
     }
@@ -114,6 +119,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
             else group.name = body.name.trim();
           }
           if (body.note !== undefined) group.note = assertNote(body.note);
+          updateZstdRequest(group, body.zstdRequest);
           if (body.rateLimits !== undefined) {
             normalizeGroupRateLimits(body.rateLimits);
             group.rateLimits = normalizeGroupRateLimits({ ...normalizeGroupRateLimits(group.rateLimits), ...body.rateLimits });
@@ -162,7 +168,9 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         const key = route.upstreamApiKey ?? group.upstreamApiKey;
         if (!key) throw httpError(400, '未配置上游 Key；管理台不会使用客户端 Key 进行模型发现');
         const privateKeys = [group.upstreamApiKey, ...(group.upstreams ?? []).flatMap(upstream => upstream.apiKeys), ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []), ...Object.values(group.routes ?? {}).map(r => r?.upstreamApiKey)].filter(secret => typeof secret === 'string');
-        const result = await discoverUpstreamModels({ baseURL: route.baseURL, upstreamApiKey: key, protocols: [protocol] }, { routeAuth: route.auth, routeContext: route, privateKeys });
+        const result = await discoverUpstreamModels({ baseURL: route.baseURL, upstreamApiKey: key, protocols: [protocol] }, {
+          routeAuth: route.auth, routeContext: route, privateKeys, upstreamFallbacks: getUpstreamFallbacks(resolved),
+        });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -175,7 +183,10 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
         res.once('close', cancel);
         try {
           if (res.destroyed) return;
-          const result = await probeModelProtocols(group, body, { signal: abort.signal });
+          const result = await probeModelProtocols(group, body, {
+            signal: abort.signal, zstdRequestOrigins: resolved.zstdRequestOrigins,
+            upstreamFallbacks: getUpstreamFallbacks(resolved),
+          });
           if (!res.destroyed) sendJson(res, 200, { ok: true, ...result });
         } finally { res.off('close', cancel); }
         return;
@@ -189,6 +200,7 @@ export function createGroupRoutes({ store, readJson, sendJson, auditEvent, group
           if (raw.groups.some(group => group.id === newId)) throw httpError(409, '目标分组 ID 已存在');
           const clone = structuredClone(source);
           clone.id = newId;
+          updateZstdRequest(clone, body.zstdRequest);
           clone.groupUsageIdentity = 'gid:' + randomBytes(16).toString('hex');
           if (body.rateLimits !== undefined) {
             normalizeGroupRateLimits(body.rateLimits);

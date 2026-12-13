@@ -11,6 +11,7 @@ import { normalizeAuditConfig } from './request-audit.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
 import { normalizePricing, normalizeBillingLimits } from './billing.mjs';
 import { availableRoutes } from './merged-group.mjs';
+import { normalizeZstdRequest } from './request-compression.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const DANGEROUS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -93,6 +94,7 @@ function sanitizeModel(model, group) {
     if (!route) continue;
     routes[protocol] = {
       baseURL: route.baseURL,
+      zstdRequest: route.zstdRequest ? normalizeZstdRequest(route.zstdRequest) : null,
       auth: route.auth ?? null,
       project: route.project ?? null,
       organization: route.organization ?? null,
@@ -133,6 +135,7 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
     if (!route) continue;
     routes[protocol] = {
       baseURL: route.baseURL,
+      zstdRequest: route.zstdRequest ? normalizeZstdRequest(route.zstdRequest) : null,
       auth: route.auth ?? (protocol === 'google' ? 'x-goog-api-key' : protocol === 'messages' ? 'x-api-key' : 'bearer'),
       project: route.project ?? null,
       organization: route.organization ?? null,
@@ -148,6 +151,7 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
     const resolved = resolvedGroup.upstreams?.find(item => item.id === upstream.id) ?? upstream;
     return {
       id: upstream.id, name: upstream.name ?? upstream.id, protocol: upstream.protocol,
+      zstdRequest: upstream.zstdRequest ? normalizeZstdRequest(upstream.zstdRequest) : null,
       baseURL: upstream.baseURL, auth: upstream.auth ?? (upstream.protocol === 'google' ? 'x-goog-api-key' : upstream.protocol === 'messages' ? 'x-api-key' : 'bearer'),
       project: upstream.project ?? null,
       organization: upstream.organization ?? null,
@@ -164,6 +168,7 @@ export function sanitizeGroup(rawGroup, resolvedGroup) {
     name: typeof rawGroup.name === 'string' && rawGroup.name ? rawGroup.name : rawGroup.id,
     note: typeof rawGroup.note === 'string' ? rawGroup.note : '',
     enabled: rawGroup.enabled !== false,
+    zstdRequest: rawGroup.zstdRequest ? normalizeZstdRequest(rawGroup.zstdRequest) : null,
     rateLimits: normalizeGroupRateLimits(rawGroup.rateLimits),
     upstreamKey: describeSecret(rawGroup.upstreamApiKey),
     routes,
@@ -195,6 +200,7 @@ export function sanitizeSettings(raw, compiled, runtime = {}) {
     upstreamTimeoutMs: compiled.upstreamTimeoutMs,
     requestTimeoutMs: compiled.requestTimeoutMs,
     accessLog: compiled.accessLog === true,
+    legacyZstd: Boolean(raw.zstdRequestOrigins?.length),
     audit: normalizeAuditConfig(compiled.audit ?? raw.audit),
     groups: raw.groups.length,
     activeGroups: raw.groups.filter(group => group.enabled !== false).length,
@@ -213,6 +219,9 @@ export function friendlyError(error) {
     [/At least one key group is required/i, '至少保留一个上游分组'],
     [/Invalid or duplicate group id/i, '分组 ID 为空或重复'],
     [/Invalid group enabled flag/i, '分组启用状态必须是布尔值'],
+    [/requires Node.js with Zstandard support/i, '当前 Node.js 缺少 Zstandard 支持，请升级 Node.js 后再启用压缩'],
+    [/zstdRequestOrigins|upstreamFallbacks|zstdRequestFallbacks/i, '请检查上游地址和备用映射，使用完整的 HTTPS 源并避免链式切换'],
+    [/zstdRequest/i, 'Zstd 请求压缩需要布尔开关 enabled，level 可设为 1–22 的整数'],
     [/Group requires apiKeys or virtualApiKeys/i, '分组至少需要一个访问密钥（虚拟 Key 或直通 Key）'],
     [/new keys require a future expiry/i, '新密钥的 Expires At 必须晚于当前时间'],
     [/Invalid MR (?:Expires at|expiry metadata)/i, 'MR Expires at 无效，请提供带时区的日期时间；留空表示永不过期'],
@@ -299,10 +308,21 @@ export function normalizeSecret(value, name = '密钥') {
   throw httpError(400, name + '必须是字符串、{env: "NAME"} 或 null');
 }
 
+// Omission preserves a saved setting. Explicit null removes the override.
+export function updateZstdRequest(target, value) {
+  if (value === undefined) return;
+  if (value === null) delete target.zstdRequest;
+  else {
+    try { target.zstdRequest = normalizeZstdRequest(value, target.zstdRequest); }
+    catch (error) { throw httpError(400, friendlyError(error).message); }
+  }
+}
+
 export function normalizeRoute(route, existing, name = '路由') {
   if (route === null) return null;
   if (!isObject(route)) throw httpError(400, name + '必须是 JSON 对象');
   const merged = existing ? structuredClone(existing) : {};
+  updateZstdRequest(merged, route.zstdRequest);
   if (route.baseURL !== undefined) {
     if (typeof route.baseURL !== 'string' || !route.baseURL.trim()) throw httpError(400, 'Base URL 不能为空');
     merged.baseURL = route.baseURL.trim();
@@ -350,11 +370,14 @@ export function normalizeUpstreams(values, existing = [], resolved = existing) {
       if (typeof value.enabled !== 'boolean') throw httpError(400, 'enabled 必须是布尔值');
       upstream.enabled = value.enabled;
     }
-    const route = normalizeRoute({ baseURL: value.baseURL, auth: value.auth, project: value.project, organization: value.organization }, upstream);
+    const route = normalizeRoute({
+      baseURL: value.baseURL, auth: value.auth, project: value.project, organization: value.organization,
+      zstdRequest: value.zstdRequest,
+    }, upstream);
     upstream.baseURL = route.baseURL;
     if (route.auth) upstream.auth = route.auth;
     else delete upstream.auth;
-    for (const field of ['project', 'organization']) {
+    for (const field of ['project', 'organization', 'zstdRequest']) {
       if (route[field] !== undefined) upstream[field] = route[field];
       else delete upstream[field];
     }
