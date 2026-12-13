@@ -4,13 +4,13 @@
 
 [![CI](https://github.com/Mika-Maki/modgaze-api/actions/workflows/ci.yml/badge.svg)](https://github.com/Mika-Maki/modgaze-api/actions/workflows/ci.yml)
 
-零第三方依赖，Node.js 22+。默认路由监听 <http://127.0.0.1:8787>，管理台监听 <http://127.0.0.1:8788>。路由按 API key 隔离模型和目标地址；客户端只需要改成本地 base URL，继续发送原来的 key、模型 ID 和原生请求，不需要、也不接受目标 baseURL 参数。
+零第三方依赖，Node.js 22.15+（22 LTS）或 24+。默认路由监听 <http://127.0.0.1:8787>，管理台监听 <http://127.0.0.1:8788>。路由按 API key 隔离模型和目标地址；客户端只需要改成本地 base URL，继续发送原来的 key、模型 ID 和原生请求，不需要、也不接受目标 baseURL 参数。
 
-管理台提供完整的本地控制面：上游分组增删改、上游 Key 更新、协议路由、模型目录、虚拟 Key 生成/轮换/撤销、直通 Key、连通性测试、运行参数、配置备份恢复、导入导出、审计与实时流量。管理台本身需要管理员密码登录；密码使用 **scrypt + 随机盐** 做哈希后保存，不存储明文，可在服务器本地重置。通过反向代理访问时，首次设置密码、修改密码和备份下载仍只允许服务器本机执行；常规管理在登录后可用。
+管理台提供完整的本地控制面：上游分组增删改、上游 Key 更新、协议路由、模型目录、虚拟 Key 生成/轮换/撤销、直通 Key、连通性测试、运行参数、配置备份恢复、导入导出、调用日志与实时流量。管理台本身需要管理员密码登录；密码使用 **scrypt + 随机盐** 做哈希后保存，不存储明文，可在服务器本地重置。通过反向代理访问时，首次设置密码、修改密码和备份下载仍只允许服务器本机执行；常规管理在登录后可用。
 
 ## Quickstart
 
-要求 Node.js 22+，零第三方依赖，不需要 `npm install`。默认路由监听 `http://127.0.0.1:8787`，管理台监听 `http://127.0.0.1:8788`，默认都只绑定回环地址。下文 `/path/to/modgaze-api` 为项目目录示例，请替换为实际克隆路径。
+要求 Node.js 22.15+（22 LTS）或 24+，零第三方依赖，不需要 `npm install`。默认路由监听 `http://127.0.0.1:8787`，管理台监听 `http://127.0.0.1:8788`，默认都只绑定回环地址。下文 `/path/to/modgaze-api` 为项目目录示例，请替换为实际克隆路径。
 
 ```bash
 cd /path/to/modgaze-api
@@ -58,7 +58,7 @@ npm run service:restart
 npm run service:stop
 ```
 
-前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。默认关闭访问日志；开启 accessLog 后只记随机 request_id、method、protocol、status、duration_ms，不记 key、正文、查询、模型或上游地址。后台进程独立于当前会话。
+前台运行使用 npm start；Linux 后台管理使用 service:*，日志 run/modgaze.log，PID 身份文件 run/service.json。两者互斥：后台服务占用 8787/8788 时再跑 npm start 会以 `EADDRINUSE` 退出，先 npm run service:stop 再前台启动。管理台与路由在同一进程内启动；如需关闭管理台，可在启动时加 `--no-admin`。调用、补账和管理日志保存在 `run/logs/logs.sqlite`。即使关闭管理台，路由也会继续记录调用。后台进程独立于当前会话。
 
 通过管理台保存配置会热重载路由（正在进行的请求不受影响）。手动改 `config/local.json` 后，可在管理台点「重载配置」或执行 `npm run service:restart`。监听地址/端口和管理台端口变更需要重启进程后生效。npm run import 在配置已存在时不会覆盖；从源文档重建（npm run import:preparation）默认拒绝覆盖，使用 `npm run import:preparation -- --force` 时，先将旧文件原样备份到项目 `run/backups/backup-<时间>-preparation-<UUID>.json`，再原子替换。备份失败时保留旧配置；自定义 `--output` 也使用项目备份目录。
 
@@ -66,15 +66,25 @@ npm run service:stop
 
 管理台只绑定回环地址，不对外开放。打开 <http://127.0.0.1:8788> 后：
 
-- **控制中枢**：屏幕中央是由 SVG + CSS 绘制的巨眼；瞳孔跟随鼠标方向移动，点击任意位置会瞬间收缩。四张玻璃态模块卡环绕眼睛排列，鼠标经过时对应的血管连线亮起并出现流动脉冲；底部 Dock 显示本地端点与实时请求计数。
+- **控制中枢**提供上游分组、本地密钥、调用日志、系统设置和配置备份入口。
 - **上游分组**：新建、编辑、克隆、启用/禁用、删除分组；更新分组级上游 API Key；管理 chat / responses / messages / embeddings / images / google 分组路由与模型级路由覆盖。
 - **模型**：添加/编辑/删除模型；设置上游模型名、上下文窗口、最大输出、输入模态、reasoningEfforts、defaults；支持逐行批量导入。上下文和输出上限可以留空，界面显示为「∞」，路由器不会主动截断请求。 手动添加模型时也可读取上游目录，选择模型并带入元数据；协议可手选或从上游探测。详见[模型协议和发现](docs/model-protocols.md)。
 - **本地密钥**：生成、查看、复制、重命名、轮换、删除虚拟 Key；管理兼容旧客户端的直通 Key；导出全部虚拟 Key（含明文，下载前有确认）。
 - **连通性测试**：从服务端直接请求上游（模型列表或最多 16 tokens 的真实生成），或用虚拟 Key 请求本机路由，验证鉴权与模型发现。测试结果中的上游 Key 会被脱敏。
-- **系统与维护**：修改监听地址、路由端口、管理台端口、请求体上限、超时和访问日志；热重载配置；重启 service 托管进程；查看运行时与文件路径。
+- **系统与维护**：修改监听地址、路由端口、管理台端口、请求体上限、超时和请求 IP 来源；热重载配置；重启 service 托管进程；查看运行时与文件路径。
 - **备份与恢复**：每次写配置前自动备份，保留最近 40 份；可手动打标签、恢复、删除。下载仅限本机控制台，且内容已脱敏（凭证为占位符）。
 - **配置导入导出**：脱敏配置可直接下载；完整配置必须重新输入管理员密码后才会由服务端返回。粘贴/选择 JSON 先校验再导入，校验失败不会写盘。
-- **审计**：保留登录、分组、设置等管理动作历史；新增可配置请求审计，支持 Request IP、Input / Output / Reasoning Token、System Prompt、Model、Group、Key 指纹独立开关，并按 Tunnel 传来的真实 IP 分类。请求审计默认关闭，配置热生效。
+- **日志**（管理台 `#/logs`） 可按 RequestID、协议、时间、模型、分组、Key 指纹、状态和计费结果查找记录，支持导出 CSV 和 JSONL。
+
+### 调用与计费日志
+
+在管理台打开「日志」，输入客户端、平台或上游提供的请求 ID，勾选「精确匹配」后查询。点击记录查看各次上游尝试、HTTP 状态和耗时，以及请求模型、实际转发模型、上游报告模型。详情中的「关联记录」可查找同一 Response 的后续读取或同一 RequestID 的补账。导出遵循当前已执行的筛选条件，包含所有分页。导出文件可能包含 IP 和上游地址，请按核查范围保存和分享。
+
+- 每次请求生成独立的本地 RequestID，通过响应头 `X-Amerge-Request-ID` 返回。客户端的 `X-Request-ID`、`Request-ID`、可选的 `X-AIHub-Request-ID` 与上游返回的请求 ID 分开记录。外部传入的 ID 只用于关联。调用 Key 和上游 Key 只保留 SHA-256 指纹的前 16 位。共享 Key 下的调用者身份待 AIHub Supplier 接入后区分。
+- 用量来自上游报告。入账 Token、单价、倍率、币种和本次金额来自本地账本。重复读取只记录差额，缓存修正可为负值。金额字段 `billing.chargeNanos` 的单位为对应币种的十亿分之一。缺失用量和未配置价格分别标记。调用记录保留当时的结算状态，后续 Chat 补账带原 RequestID 单独记录。
+- 日志库按每条记录的写入时间滚动保留。最近 7 天保存未压缩的 JSON，满 7 天用 Zstd 8 级压缩每条日志正文，保留查询索引，满 90 天清理。启动时补做停机期间到期的归档和清理。日志清理独立于 Token 账本、配置备份及用户已导出的文件。
+- 首次启动从旧 `run/request-audit/`、`run/admin-security/` 的 JSONL 轮转文件导入 90 天内可识别的元数据，保留原始时间和原文件。旧文件可能包含提示词，需单独保管。新版只记录选定元数据，排除对话正文、提示词、原始凭据、Cookie 和查询字符串。旧 `accessLog` 和审计字段开关已停用，原 IP 偏好继续生效。可在「系统设置 → 请求 IP」修改 `logging.requestIp`、`logging.ipSource` 和 `logging.trustedProxies`，仅影响后续调用记录。
+- 管理接口 `GET /api/logs` 和 `GET /api/logs/export` 使用管理员会话。类型 `kind` 支持 `request`、`reconciliation`、`admin`、`security` 和 `all`。通过 `q` 搜索，`exact=1` 区分大小写并匹配完整字段。可按 `from`、`to`（Unix 毫秒）、`status`、`protocol`、`billing` 筛选。列表默认 30 条，上限 100 条，后续页使用 `cursor=<next.time>.<next.seq>`，并将 `to` 固定为首页的 `asOf`。导出支持 `format=csv` 和 `format=jsonl`。
 
 ### MergedGroup 共享上游池
 

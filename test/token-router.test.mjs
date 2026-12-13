@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { gzipSync } from 'node:zlib';
 import { createRouter, compileConfig } from '../src/router.mjs';
+import { openLogStore } from '../src/log-store.mjs';
 import { createTokenUsageStore } from '../src/token-usage.mjs';
 
 const CLIENT = 'mr-token-router-client', DIRECT = 'synthetic-token-direct';
@@ -244,6 +245,14 @@ test('missing terminal Chat usage persists across restart and reconciliation res
   assert.deepEqual(JSON.parse(list), [pending]);
   await runCommand([...command, 'settle', pending.requestId, '20', '5']);
   await assert.rejects(runCommand([...command, 'settle', pending.requestId, '20', '5']), /No pending Chat stream/);
+  const logs = await openLogStore({ directory: join(f.directory, 'logs') });
+  try {
+    const { items } = await logs.query({ kind: 'reconciliation', q: pending.requestId, exact: true });
+    assert.equal(items.length, 1);
+    assert.equal(items[0].billing.chargeNanos, 30000);
+    assert.equal(items[0].billing.state, 'settled');
+    assert.equal(items[0].usage.totalTokens, 25);
+  } finally { await logs.close(); }
   const snapshot = await reopened.snapshot({ keyId: hash(CLIENT) });
   assert.equal(snapshot.total.totalTokens, 25); assert.equal(snapshot.total.requests, 1);
   assert.equal(snapshot.billing.total.USD, 0.00003);

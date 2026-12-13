@@ -274,10 +274,10 @@ test('admin settings, validation, backups, password rotation and logout work', a
   const setupResponse = await f.request('/api/auth/setup', { method: 'POST', body: { password: 'admin-test-password-123' }, csrf: false });
   f.session.csrf = setupResponse.json.csrfToken;
 
-  let response = await f.request('/api/settings', { method: 'PATCH', body: { upstreamTimeoutMs: 130000, accessLog: true } });
+  let response = await f.request('/api/settings', { method: 'PATCH', body: { upstreamTimeoutMs: 130000, logging: { requestIp: false } } });
   assert.equal(response.status, 200);
   assert.equal(response.json.settings.upstreamTimeoutMs, 130000);
-  assert.equal(response.json.settings.accessLog, true);
+  assert.equal(response.json.settings.logging.requestIp, false);
 
   const raw = JSON.parse(await readFile(f.configPath, 'utf8'));
   response = await f.request('/api/config/validate', { method: 'POST', body: { config: raw } });

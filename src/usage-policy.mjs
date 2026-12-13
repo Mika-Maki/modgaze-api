@@ -17,7 +17,7 @@ export function forceChatStreamUsage(parsed) {
 const counter = value => Number.isSafeInteger(value) && value >= 0;
 
 // Use a single provider usage document. Mid-stream deltas aggregated by the
-// audit observer cannot establish the final counts for this generation.
+// usage observer cannot establish the final counts for this generation.
 export function terminalChatUsage(document) {
   const usage = document?.usage;
   if (!usage) return;

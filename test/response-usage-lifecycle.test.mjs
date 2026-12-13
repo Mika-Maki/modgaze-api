@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createRouter } from '../src/router.mjs';
 import { createTokenUsageStore } from '../src/token-usage.mjs';
+import { openLogStore } from '../src/log-store.mjs';
 import { openResponseLedger } from '../src/response-ledger.mjs';
 
 const key = 'mr-lifecycle-fixture', other = 'mr-lifecycle-other';
@@ -18,6 +19,7 @@ const document = (usage, extra = {}) => ({ id: 'resp_lifecycle', object: 'respon
 async function fixture(t, { billingLimits = {}, tokenLimits = {} } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'amerge-response-usage-'));
   const servers = new Set(); let store, scope, gateway, base, handler;
+  const logs = await openLogStore({ directory: join(directory, 'logs') });
   const requests = [];
   const completed = new Set(), waiters = new Map();
   const finalized = requestId => completed.has(requestId) ? Promise.resolve() : new Promise(resolve => waiters.set(requestId, resolve));
@@ -34,13 +36,13 @@ async function fixture(t, { billingLimits = {}, tokenLimits = {} } = {}) {
   const start = async () => {
     store = createTokenUsageStore({ directory: join(directory, 'tokens') });
     scope = await openResponseLedger({ directory: join(directory, 'ownership') });
-    gateway = createRouter(config, { tokenUsageStore: store, responseScope: scope, onRequest: ({ requestId }) => {
+    gateway = createRouter(config, { logStore: logs, tokenUsageStore: store, responseScope: scope, onRequest: ({ requestId }) => {
       completed.add(requestId); waiters.get(requestId)?.(); waiters.delete(requestId);
     } }); base = await listen(gateway);
   };
   await start();
-  t.after(async () => { for (const server of [...servers].reverse()) await close(server); await store.close(); await scope.close(); await rm(directory, { recursive: true, force: true }); });
-  return { config, requests, handler(fn) { handler = fn; }, reload() { gateway.reload(config); },
+  t.after(async () => { for (const server of [...servers].reverse()) await close(server); await store.close(); await scope.close(); await logs.close(); await rm(directory, { recursive: true, force: true }); });
+  return { config, requests, logs, handler(fn) { handler = fn; }, reload() { gateway.reload(config); },
     async restart() { await close(gateway); await store.close(); await scope.close(); await start(); },
     async snapshot(options) { await store.drain(); return store.snapshot(options); },
     async request({ method = 'POST', path = '/v1/responses', body = { model: 'm', input: 'hello' }, apiKey = key, headers = {} } = {}) {
@@ -72,6 +74,10 @@ test('background usage settles once after restart at the admission tariff and en
   assert.ok(reads.every(r => r.status === 200));
   let snapshot = await f.snapshot();
   assert.equal(snapshot.total.totalTokens, 2000); assert.equal(snapshot.total.requests, 1); assert.equal(snapshot.billing.total.USD, 0.002);
+  const calls = (await f.logs.query({ q: 'resp_lifecycle', exact: true })).items;
+  assert.equal(calls.filter(row => row.billing.state === 'duplicate').length, 4);
+  assert.equal(calls.filter(row => row.billing.state === 'pending').length, 1);
+  assert.equal(calls.reduce((sum, row) => sum + (row.billing.chargeNanos ?? 0), 0), 2000000);
   const denied = await f.request(); assert.equal(denied.status, 429); assert.match(denied.text, /billing_quota_exceeded/);
   await f.restart();
   assert.equal((await f.request({ method: 'GET', path: '/v1/responses/resp_lifecycle' })).status, 200);
@@ -180,6 +186,12 @@ test('partial SSE usage is extended, not replayed, and cached-input price correc
   const snapshot = await f.snapshot(); assert.equal(snapshot.total.totalTokens, 12); assert.equal(snapshot.total.cachedTokens, 8); assert.equal(snapshot.total.requests, 1); assert.equal(snapshot.billing.total.USD, 0.000004);
   assert.equal((await f.snapshot({ keyId: originalId })).total.totalTokens, 12);
   assert.equal((await f.snapshot({ keyId: replacementId })).total.totalTokens, 0);
+  const { items } = await f.logs.query({ q: 'resp_lifecycle', exact: true });
+  assert.deepEqual(items.map(row => row.billing.chargeNanos), [-6000, 10000]);
+  assert.equal(items[0].billing.pricing.inputPerMillion, 1);
+  assert.equal(items[0].billing.cumulativeNanos, 4000);
+  assert.equal(items[0].billing.tokens.inputTokens, 0);
+  assert.equal(items[0].billing.tokens.outputTokens, 2);
 });
 
 test('an interrupted SSE settles observed usage and a later GET adds only the missing tokens', async t => {

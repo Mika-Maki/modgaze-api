@@ -14,7 +14,6 @@ function renderOverview() {
   const service = data.service || {};
   const summaryData = data.summary || {};
   const groups = data.groups || [];
-  const recent = (stats.recent || []).slice(0, 8);
   const byGroup = stats.byGroup || {};
   const topGroups = [...groups].sort((a, b) => (byGroup[b.id]?.requests || 0) - (byGroup[a.id]?.requests || 0)).slice(0, 6);
   const errorRate = stats.errorRate || 0;
@@ -85,14 +84,10 @@ function renderOverview() {
       </div>
     </section>
 
-    <section class="grid-half">
+    <section>
       <div class="panel">
         <div class="panel-head"><div><h2 class="panel-title">分组健康度</h2><p class="panel-sub">按累计请求排序</p></div><a class="btn btn-sm btn-ghost" href="#/groups">全部 ${icon('chevron-right')}</a></div>
         <div class="panel-body" id="groups-health">${topGroups.length ? `<div class="group-mini-list">${topGroups.map(group => groupHealthRow(group, byGroup[group.id])).join('')}</div>` : emptyState('还没有分组', '创建第一个上游分组后，健康度会显示在这里。', 'plus', '新建分组', 'new-group')}</div>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><div><h2 class="panel-title">最近请求</h2><p class="panel-sub">不含请求正文与密钥</p></div><button class="icon-btn" data-action="refresh" title="刷新">${icon('refresh')}</button></div>
-        <div class="panel-body" id="recent-requests">${recentTable(recent)}</div>
       </div>
     </section>`;
 }
@@ -104,23 +99,6 @@ function groupHealthRow(group, stat) {
     <span class="group-mini-copy"><b>${esc(group.name)}</b><span>${esc(group.id)} · ${group.models.length} models</span></span>
     <span class="group-mini-meta">${group.enabled ? '<i class="dot dot-green"></i>' : '<i class="dot dot-red"></i>'}<span class="live-count">${fmtNum(requests)} req</span>${errors ? '<span class="badge badge-red">' + errors + '</span>' : ''}</span>
   </a>`;
-}
-function recentTable(recent) {
-  if (!recent.length) return emptyState('还没有请求', '客户端第一次调用 /v1/* 后，这里会出现实时请求记录。', 'activity');
-  return `<div class="table-wrap"><table class="requests-table"><thead><tr><th>时间</th><th>分组</th><th>协议</th><th>模型</th><th>状态</th><th class="text-right">耗时</th></tr></thead><tbody id="recent-requests-live">${recentRows(recent)}</tbody></table></div>`;
-}
-function recentRows(recent) {
-  return recent.map(item => {
-    const group = findGroup(item.group);
-    return `<tr>
-      <td class="mono">${new Date(item.time).toLocaleTimeString('zh-CN', { hour12: false })}</td>
-      <td class="group-name">${item.group ? esc(group?.name || item.group) : '<span class="faint">未鉴权</span>'}</td>
-      <td>${item.protocol && PROTOCOLS.includes(item.protocol) ? protoBadge(item.protocol) : '<span class="badge">' + esc(item.protocol || 'local') + '</span>'}</td>
-      <td class="mono group-name">${esc(item.model || '—')}</td>
-      <td><span class="status-code ${statusClass(item.status)}">${item.status || 0}</span></td>
-      <td class="text-right mono">${fmtMs(item.durationMs)}</td>
-    </tr>`;
-  }).join('');
 }
 function protocolMixHtml(stats) {
   const counts = stats.byProtocol || {};
@@ -190,8 +168,6 @@ function updateLiveStats() {
   if (chart) chart.innerHTML = trafficChartSvg(stats);
   const mix = $('#protocol-mix');
   if (mix) mix.innerHTML = protocolMixHtml(stats);
-  const recent = $('#recent-requests-live');
-  if (recent) recent.innerHTML = recentRows((stats.recent || []).slice(0, 8));
   const health = $('#groups-health');
   if (health && app.route.name === 'overview') {
     const byGroup = stats.byGroup || {};
@@ -204,4 +180,4 @@ function updateLiveStats() {
   });
 }
 
-export { renderTokenUsage, updateTokenUsage, renderOverview, groupHealthRow, recentTable, recentRows, protocolMixHtml, trafficChartSvg, renderTrafficChart, updateLiveStats };
+export { renderTokenUsage, updateTokenUsage, renderOverview, groupHealthRow, protocolMixHtml, trafficChartSvg, renderTrafficChart, updateLiveStats };

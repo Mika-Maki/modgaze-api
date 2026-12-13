@@ -241,7 +241,7 @@ test('management errors never return raw exception secrets, including reload rol
   const f = await fixture(t, { reload: async () => { throw new Error('upstream response credential: ' + SECRET); } });
   await f.login();
   const before = await readFile(f.configPath, 'utf8');
-  const response = await f.request('/api/settings', { method: 'PATCH', body: { accessLog: true } });
+  const response = await f.request('/api/settings', { method: 'PATCH', body: { logging: { requestIp: false } } });
   assert.equal(response.status, 500, response.text);
   assert.equal(response.json.error.detail, null);
   assert.ok(!response.text.includes(SECRET));

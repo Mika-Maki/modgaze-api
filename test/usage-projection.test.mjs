@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAuditObserver } from '../src/request-audit.mjs';
+import { createUsageObserver } from '../src/usage-observer.mjs';
 
 async function observe(source, type = 'application/json', size = 71, protocol = 'responses') {
   const seen = [], wire = [];
-  const stream = createAuditObserver(type, value => seen.push(value), { tokenUsage: true, protocol });
+  const stream = createUsageObserver(type, value => seen.push(value), { protocol });
   stream.on('data', chunk => wire.push(chunk));
   const done = new Promise((resolve, reject) => { stream.on('end', resolve); stream.on('error', reject); });
   const bytes = Buffer.from(source);

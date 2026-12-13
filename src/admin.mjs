@@ -1,7 +1,11 @@
 import { adminClient, trustedProxyAddresses } from './admin-client.mjs';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { createAdminSecurityLog } from './admin-security-log.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { openLogStore } from './log-store.mjs';
+import { serveLogs } from './admin-logs.mjs';
+import { logText } from './request-trace.mjs';
+import { resolvedCredentials, secretRedactor } from './secrets.mjs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
@@ -14,7 +18,6 @@ import {
 } from './admin-store.mjs';
 import { PROTOCOLS } from './router.mjs';
 import { createMetrics } from './metrics.mjs';
-import { createRequestAudit } from './request-audit.mjs';
 import { createRequestLimiter, normalizeRateLimits } from './rate-limit.mjs';
 import {
   BODY_LIMIT, PUBLIC_ORIGIN_REQUEST, clearSessionCookie, decodeSegment,
@@ -60,7 +63,6 @@ export async function createAdmin(options = {}) {
   const routerPort = typeof options.routerPort === 'function' ? options.routerPort : () => options.routerPort;
   const reload = options.reload ?? (async () => {});
   const metrics = options.metrics ?? createMetrics();
-  const requestAudit = options.requestAudit ?? createRequestAudit();
   const tokenUsageStore = options.tokenUsageStore ?? createTokenUsageStore({ directory: join(runDir, 'token-usage') });
   const auth = new AdminAuth(authPath);
   const limiter = createRequestLimiter();
@@ -69,7 +71,8 @@ export async function createAdmin(options = {}) {
   if (!Number.isSafeInteger(rateLimitsRefreshMs) || rateLimitsRefreshMs < 1 || rateLimitsRefreshMs > 2147483647) throw new Error('Invalid rateLimitsRefreshMs');
   const store = options.store ?? new ConfigStore({ configPath, backupDir, reload });
   const initialSnapshot = await store.read();
-  requestAudit.configure(initialSnapshot.compiled.audit);
+  let logRedactor = options.logRedactor ?? secretRedactor(resolvedCredentials(initialSnapshot.resolved));
+  const logContext = new AsyncLocalStorage();
   let rateLimits = normalizeRateLimits(options.rateLimits ?? initialSnapshot.compiled.rateLimits);
   let rateLimitsSignature = JSON.stringify(initialSnapshot.compiled.rateLimits);
   let limitsGeneration = 0;
@@ -83,6 +86,7 @@ export async function createAdmin(options = {}) {
     ++reloadingLimits;
     try {
       await reloadStore(resolved);
+      if (resolved.groups) logRedactor = secretRedactor(resolvedCredentials(resolved));
       if (!limitsClosed) {
         rateLimits = normalizeRateLimits(resolved.rateLimits);
         rateLimitsSignature = JSON.stringify(rateLimits);
@@ -149,13 +153,16 @@ export async function createAdmin(options = {}) {
     return limiter.acquire([passwordSlot()]);
   }
   const startedAt = Date.now();
-  const audit = [];
   const sessions = new SessionStore();
   let authFingerprint;
 
-  function auditEvent(action, target, ok = true, detail = null) {
-    audit.unshift({ time: Date.now(), action, target, ok, detail: detail == null ? null : String(detail).slice(0, 300) });
-    if (audit.length > 250) audit.length = 250;
+  function auditEvent(action, target, ok = true) {
+    const context = logContext.getStore();
+    const client = context?.client();
+    logStore.record({
+      kind: 'admin', requestId: context?.requestId ?? randomUUID(), time: Date.now(), action, ok,
+      target: logText(target, logRedactor), requestIp: client?.ip, ipSource: client?.source,
+    });
   }
 
   async function authState() {
@@ -315,8 +322,6 @@ export async function createAdmin(options = {}) {
       summary: snapshot.summary,
       groups,
       stats: metrics.snapshot(),
-      recentAudit: audit.slice(0, 100),
-      requestAudit: requestAudit.snapshot(),
       backups,
       limits: {
         protocols: PROTOCOLS,
@@ -353,7 +358,6 @@ export async function createAdmin(options = {}) {
       if (group.type !== 'merged' && !(group.virtualApiKeys?.length) && group.apiKeys?.length) warnings.push('分组 ' + group.id + ' 仅使用直通 Key，客户端需要发送真实上游 Key');
     }
     if (compiled.host !== '127.0.0.1' && compiled.host !== 'localhost') warnings.push('路由监听地址不是回环地址，请确认防火墙与访问控制');
-    if (raw.accessLog === true) warnings.push('访问日志已开启；日志只记录请求 ID、方法、协议、状态和耗时');
     return warnings;
   }
 
@@ -439,7 +443,7 @@ export async function createAdmin(options = {}) {
   }
 
   const system = createSystemRoutes({
-    store, metrics, requestAudit, tokenUsageStore, audit, auditEvent, serviceStatus, statePayload, runtimeInfo,
+    store, metrics, tokenUsageStore, auditEvent, serviceStatus, statePayload, runtimeInfo,
     currentAdminPort, routerPort, configWarnings, incomingConfig,
     readAuthJson, restartRequired, projectRoot, backupDir, auth, acquirePasswordSlot,
   });
@@ -489,6 +493,8 @@ export async function createAdmin(options = {}) {
       if (parts.length === 2) return await groups.handleGroupCollection(req, res);
       return await groups.handleGroups(req, res, parts, url);
     }
+
+    if (parts[1] === 'logs') return serveLogs(req, res, url, logStore, auditEvent);
 
     if (parts[1] === 'test' && parts[2] === 'router' && method === 'POST' && parts.length === 3) {
       const body = await readJson(req);
@@ -546,7 +552,7 @@ export async function createAdmin(options = {}) {
   }
 
   async function handle(req, res) {
-    const requestId = randomUUID();
+    const { requestId } = logContext.getStore();
     const started = Date.now();
     let action = 'other', stage = 'request', decision = 'allowed', recorded = false;
     const recordSecurity = () => {
@@ -555,11 +561,11 @@ export async function createAdmin(options = {}) {
       const status = res.writableFinished ? res.statusCode : 499;
       if (status < 400 && !action.startsWith('auth.')) return;
       const client = clientFor(req);
-      securityLog.record({ event: 'admin_security', time: Date.now(), request_id: requestId,
+      logStore.record({ kind: 'security', time: Date.now(), requestId,
         action, status, decision: status === 499 ? 'aborted' : decision,
-        peer_ip: client.peer, client_ip: client.ip, client_ip_source: client.source,
+        peerIp: client.peer, requestIp: client.ip, ipSource: client.source,
         transport: req.socket.encrypted ? 'tls' : req[PUBLIC_ORIGIN_REQUEST] ? 'https_proxy' : 'http',
-        duration_ms: Date.now() - started });
+        durationMs: Date.now() - started });
     };
     res.once('finish', recordSecurity);
     res.once('close', recordSecurity);
@@ -639,8 +645,11 @@ export async function createAdmin(options = {}) {
     }
   }
 
-  const securityLog = await createAdminSecurityLog(join(runDir, 'admin-security'));
-  const server = http.createServer((req, res) => { handle(req, res).catch(error => handleError(res, error)); });
+  const logStore = options.logStore ?? await openLogStore({ directory: join(runDir, 'logs'), legacy: { runDir, redact: logRedactor } });
+  const server = http.createServer((req, res) => {
+    logContext.run({ requestId: randomUUID(), client: () => clientFor(req) },
+      () => handle(req, res).catch(error => handleError(res, error)));
+  });
   server.requestTimeout = 60000;
   server.headersTimeout = 15000;
   server.keepAliveTimeout = 5000;
@@ -652,8 +661,8 @@ export async function createAdmin(options = {}) {
     stopLimitsRefresh();
     clearInterval(prune);
     return closeServer.call(this, error => {
-      if (options.closeSecurityLogOnClose === false) { callback?.(error); return; }
-      securityLog.close().then(() => callback?.(error), logError => callback?.(error ?? logError));
+      if (options.logStore) { callback?.(error); return; }
+      logStore.close().then(() => callback?.(error), logError => callback?.(error ?? logError));
     });
   };
   server.on('close', () => { stopLimitsRefresh(); clearInterval(prune); });
@@ -663,8 +672,7 @@ export async function createAdmin(options = {}) {
   server.adminAuthPath = authPath;
   server.adminBackupDir = backupDir;
   server.adminMetrics = metrics;
-  server.flushSecurityLog = () => securityLog.flush();
-  server.closeSecurityLog = () => securityLog.close();
+  server.logStore = logStore;
   await authState();
   scheduleLimitsRefresh();
   return server;

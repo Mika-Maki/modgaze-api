@@ -1,7 +1,5 @@
-// Live, process-local request metrics. Nothing here is written to disk and no
-// credential material is ever stored: only group id, protocol, model id, status,
-// latency and whether the caller used a virtual key or a passthrough key.
-export function createMetrics({ recentLimit = 200, bucketMs = 60000, bucketCount = 60 } = {}) {
+// Live aggregate metrics only. Individual requests belong to the log store.
+export function createMetrics({ bucketMs = 60000, bucketCount = 60 } = {}) {
   let startedAt = Date.now();
   let requests = 0;
   let errors = 0;
@@ -14,7 +12,6 @@ export function createMetrics({ recentLimit = 200, bucketMs = 60000, bucketCount
   const buckets = new Map();
   const latencies = [];
   let latencyPercentiles = null;
-  const recent = [];
 
   const bump = (map, key, fields = {}) => {
     const current = map.get(key) ?? { requests: 0, errors: 0 };
@@ -50,20 +47,6 @@ export function createMetrics({ recentLimit = 200, bucketMs = 60000, bucketCount
     buckets.set(bucketKey, bucket);
     const oldest = bucketKey - bucketCount + 1;
     for (const key of buckets.keys()) if (key < oldest) buckets.delete(key);
-
-    recent.unshift({
-      time,
-      requestId: typeof entry.requestId === 'string' ? entry.requestId : null,
-      method: entry.method ?? null,
-      protocol: entry.protocol ?? 'local',
-      status,
-      outcome: typeof entry.outcome === 'string' ? entry.outcome : (status >= 400 ? 'error' : 'success'),
-      durationMs,
-      group: entry.group ?? null,
-      model: entry.model ?? null,
-      auth: entry.auth ?? null,
-    });
-    if (recent.length > recentLimit) recent.length = recentLimit;
   }
 
   function percentile(sorted, fraction) {
@@ -104,7 +87,6 @@ export function createMetrics({ recentLimit = 200, bucketMs = 60000, bucketCount
       byGroup: Object.fromEntries([...groups.entries()]),
       byAuth: Object.fromEntries([...authKinds.entries()]),
       buckets: series,
-      recent: recent.slice(0, 100),
     };
   }
 
@@ -115,7 +97,7 @@ export function createMetrics({ recentLimit = 200, bucketMs = 60000, bucketCount
     latencySum = 0;
     latencyMax = 0;
     latencyPercentiles = null;
-    statuses.clear(); protocols.clear(); groups.clear(); authKinds.clear(); buckets.clear(); latencies.length = 0; recent.length = 0;
+    statuses.clear(); protocols.clear(); groups.clear(); authKinds.clear(); buckets.clear(); latencies.length = 0;
   }
 
   return { record, snapshot, reset };

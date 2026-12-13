@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGroupTest, createRouterTest } from '../src/admin-probe.mjs';
 import { discoverUpstreamModels } from '../src/admin-discovery.mjs';
-import { extractSystemPrompt } from '../src/request-audit.mjs';
+import { logText } from '../src/request-trace.mjs';
+import { secretRedactor } from '../src/secrets.mjs';
 
 // Version, timestamp, IV, dummy ciphertext and dummy MAC; this is not a credential.
 const frame = Buffer.alloc(73, 0x42);
@@ -30,10 +31,8 @@ test('truncated and non-JSON upstream probe bodies have no raw preview', async t
   for (let n=0; n<2; n++) assert.equal((await createGroupTest({store})({id:'g'})).snippet, '');
 });
 
-test('audit masks tokens before truncation and discovery does not return them as model IDs', async () => {
-  const system = extractSystemPrompt({instructions: 'retain ' + token + ' tail'}, 'responses');
-  assert.match(system, /^retain .* tail$/);
-  assert.doesNotMatch(system, /gAAAAAB/);
+test('logging excludes tokens and discovery does not return them as model IDs', async () => {
+  assert.equal(logText('retain ' + token + ' tail', secretRedactor([])), null);
   const result = await discoverUpstreamModels({baseURL:'https://probe.invalid/v1', upstreamApiKey:group.upstreamApiKey, protocols:['chat']}, {
     fetchImpl: async () => Response.json({data:[{id:token}, {id:'ordinary', display_name:token}]}),
   });

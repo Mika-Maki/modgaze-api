@@ -318,19 +318,24 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
       return enqueue(db => db.prepare('INSERT OR IGNORE INTO response_usage(response_key,key_id,group_identity,pricing,currency,pending) VALUES (?,?,?,?,?,?)')
         .run(responseKey, keyId, groupKey, tariff, normalized?.currency ?? null, Number(background)));
     },
-    completeResponse({ responseKey, status, hasUsage = false } = {}) {
+    completeResponse({ responseKey, status, hasUsage = false, includeReceipt = false } = {}) {
       keyIdentity(responseKey);
-      if (!['completed', 'incomplete', 'failed', 'cancelled'].includes(status)) return Promise.resolve();
+      const terminal = ['completed', 'incomplete', 'failed', 'cancelled'].includes(status);
+      if (!terminal && !includeReceipt) return Promise.resolve();
       return enqueue(db => {
         const failed = status === 'failed' || status === 'cancelled';
         // Terminal success requires usage in the terminal response, not merely
         // an earlier zero/partial snapshot. A confirmed failure/cancel closes
         // admission even when the provider reports no consumed tokens.
-        if (failed || hasUsage) db.prepare('UPDATE response_usage SET pending=0 WHERE response_key=? AND (?=1 OR measured=1)')
+        if (terminal && (failed || hasUsage)) db.prepare('UPDATE response_usage SET pending=0 WHERE response_key=? AND (?=1 OR measured=1)')
           .run(responseKey, Number(failed));
+        if (includeReceipt) {
+          const row = db.prepare('SELECT pricing, pending FROM response_usage WHERE response_key=?').get(responseKey);
+          if (row) return { pricing: JSON.parse(row.pricing), pending: Boolean(row.pending) };
+        }
       });
     },
-    async record({ requestId, keyId, group, groupUsageIdentity: identity, usage, pricing, time, responseKey } = {}) {
+    async record({ requestId, keyId, group, groupUsageIdentity: identity, usage, pricing, time, responseKey, includeReceipt = false } = {}) {
       keyIdentity(keyId);
       if (responseKey !== undefined) keyIdentity(responseKey);
       if (typeof requestId !== 'string' || !requestId || requestId.length > 1024) throw new TypeError('requestId must be a nonempty string of at most 1024 characters');
@@ -345,6 +350,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
         db.exec('BEGIN IMMEDIATE');
         try {
           let inserted = false;
+          let receipt;
           if (responseKey !== undefined) {
             const row = db.prepare('SELECT * FROM response_usage WHERE response_key=?').get(responseKey);
             // A pre-upgrade ownership entry has no trustworthy historical price
@@ -357,25 +363,41 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
               integer(nextTotal, 'cumulative totalTokens');
               const deltas = TOKEN_FIELDS.map((field, i) => i === 3 ? nextTotal - priorTotal : (next[field] ?? 0) - (previous[field] ?? 0));
               const observations = TOKEN_FIELDS.map(field => Number(next[field] !== undefined && previous[field] === undefined));
-              const tariff = JSON.parse(row.pricing), charge = chargeNanos(tariff, next) ?? 0;
+              const tariff = JSON.parse(row.pricing);
+              const priced = chargeNanos(tariff, next);
+              const charge = priced ?? 0;
               inserted = !row.measured || deltas.some(Boolean) || observations.some(Boolean) || charge !== row.charge_nanos;
+              // Return the committed difference, including late cache credits. The
+              // provider's cumulative usage is not a debit on every lifecycle GET.
+              if (includeReceipt) receipt = {
+                state: !inserted ? 'duplicate' : priced != null ? 'settled' : tariff ? 'insufficient_usage' : 'unpriced',
+                day: row.day ?? day, pricing: tariff, chargeNanos: priced == null ? null : charge - row.charge_nanos,
+                cumulativeNanos: priced, pending: Boolean(row.pending),
+                tokens: Object.fromEntries(TOKEN_FIELDS.flatMap((field, index) =>
+                  next[field] !== undefined || field === 'totalTokens' ? [[field, deltas[index]]] : [])),
+              };
               if (inserted) {
                 aggregate(db, row.group_identity ? ['', row.key_id, row.group_identity] : ['', row.key_id], row.day ?? day,
                   deltas, observations, row.measured ? 0 : 1, tariff, charge - row.charge_nanos);
                 db.prepare('UPDATE response_usage SET usage=?,charge_nanos=?,day=?,measured=1 WHERE response_key=?')
                   .run(JSON.stringify(next), charge, row.day ?? day, responseKey);
               }
-            }
+            } else if (includeReceipt) receipt = { state: 'unlinked' };
           } else {
             inserted = db.prepare('INSERT OR IGNORE INTO measured_requests(digest) VALUES (?)').run(digest).changes;
             if (inserted) {
               const groupKey = groupUsageIdentity(group, identity);
-              aggregate(db, groupKey ? ['', keyId, groupKey] : ['', keyId], day, values, present.map(Number), 1, pricing, chargeNanos(pricing, usage) ?? 0);
-            }
+              const charge = chargeNanos(pricing, usage);
+              aggregate(db, groupKey ? ['', keyId, groupKey] : ['', keyId], day, values, present.map(Number), 1, pricing, charge ?? 0);
+              if (includeReceipt) receipt = {
+                state: charge != null ? 'settled' : pricing ? 'insufficient_usage' : 'unpriced',
+                day, pricing: pricing ?? null, chargeNanos: charge, tokens: { ...usage, totalTokens: values[3] },
+              };
+            } else if (includeReceipt) receipt = { state: 'duplicate', chargeNanos: 0 };
           }
           db.exec('COMMIT');
           if (inserted) backupOnWrite(db);
-          return { recorded: Boolean(inserted) };
+          return { recorded: Boolean(inserted), ...(receipt ? { receipt } : {}) };
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       });
     },
@@ -448,7 +470,7 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
         substr(key_id,1,16) AS usageIdentityPrefix, state, currency, require_cached AS requireCached
         FROM chat_stream_pending ORDER BY admitted_at,request_id`).all().map(row => ({ ...row, requireCached: Boolean(row.requireCached) })));
     },
-    async finishChatStream({ requestId, outcome, usage } = {}) {
+    async finishChatStream({ requestId, outcome, usage, includeReceipt = false } = {}) {
       if (!['completed', 'rejected', 'interrupted', 'missing_usage'].includes(outcome)) throw new TypeError('Invalid settlement outcome');
       if (typeof requestId !== 'string' || !requestId) throw new TypeError('Invalid Chat request ID');
       if (outcome === 'completed') {
@@ -466,16 +488,21 @@ export function createTokenUsageStore({ directory, now = Date.now, onBackupError
             db.prepare('UPDATE chat_stream_pending SET state=? WHERE request_id=?').run(outcome, requestId);
             return { found: true, state: outcome };
           }
+          let receipt;
           if (outcome === 'completed') {
             const digest = createHash('sha256').update(requestId).digest();
             db.prepare('INSERT INTO measured_requests(digest) VALUES(?)').run(digest);
             const pricing = JSON.parse(row.pricing);
             const counts = [usage.inputTokens, usage.outputTokens, usage.cachedTokens ?? 0, usage.inputTokens + usage.outputTokens];
+            const charge = chargeNanos(pricing, usage);
             aggregate(db, row.group_identity ? ['', row.key_id, row.group_identity] : ['', row.key_id], row.admit_day,
-              counts, [1, 1, Number(usage.cachedTokens !== undefined), Number(usage.totalTokens !== undefined)], 1, pricing, chargeNanos(pricing, usage) ?? 0);
+              counts, [1, 1, Number(usage.cachedTokens !== undefined), Number(usage.totalTokens !== undefined)], 1, pricing, charge ?? 0);
+            if (includeReceipt) receipt = {
+              state: charge == null ? 'unpriced' : 'settled', day: row.admit_day, pricing, chargeNanos: charge, tokens: usage,
+            };
           }
           db.prepare('DELETE FROM chat_stream_pending WHERE request_id=?').run(requestId);
-          return { found: true, state: outcome };
+          return { found: true, state: outcome, ...(receipt ? { receipt } : {}) };
         });
         if (result.state === 'completed') backupOnWrite(db);
         return result;

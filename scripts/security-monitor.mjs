@@ -43,9 +43,6 @@ export async function checkExposure(config, { timeoutMs = 4000 } = {}) {
   if (!(limits.maxConcurrent > 0) && !(limits.perKeyMaxConcurrent > 0)) {
     addAlert('api-concurrency-unbounded', 'medium', 'Global and per-key API concurrency limits are unlimited; review group limits.');
   }
-  if (config.audit?.enabled && config.audit?.fields?.systemPrompt) {
-    addAlert('audit-prompt-retention', 'info', 'System prompts are included in local audit logs.');
-  }
   // Sequential, low-volume probes. No login request consumes the password budget.
   await probe('api-health', apiHost, config.port ?? 8787, '/healthz', {}, 200);
   await probe('api-anonymous-denied', apiHost, config.port ?? 8787, '/v1/models', {}, 401);

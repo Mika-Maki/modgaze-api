@@ -211,6 +211,15 @@ export function textReplacement(value, replacement) {
   return input => scanner(nodes, false, replacement, true)(input, true);
 }
 
+export function resolvedCredentials(resolved) {
+  return resolved.groups.flatMap(group => [
+    group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []),
+    ...(group.upstreams ?? []).flatMap(upstream => upstream.apiKeys ?? []),
+    ...Object.values(group.routes ?? {}).map(item => item?.upstreamApiKey),
+    ...(group.models ?? []).flatMap(item => Object.values(item.routes ?? {}).map(route => route?.upstreamApiKey)),
+  ]).filter(value => typeof value === 'string');
+}
+
 export function secretRedactor(secrets) {
   const values = [...new Set(secrets)].filter(value => value.length);
   const textNodes = compile(values, false);

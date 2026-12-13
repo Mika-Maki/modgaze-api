@@ -34,6 +34,7 @@ function showAuth(mode = 'login', options = {}) {
   app.backupErrors = null;
   app.search = '';
   app.keySearch = '';
+  app.logFilters = null;
   app.reveals.clear();
   // Hidden DOM can still contain revealed credentials and password fields.
   stopEye();

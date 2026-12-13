@@ -98,7 +98,7 @@ async function fixture(t, { configure = () => {}, handler } = {}) {
   };
   configure(config, upstreamURL);
   const logs = [];
-  const router = createRouter(config, { logger: (...args) => logs.push(args) });
+  const router = createRouter(config, { logStore: { recordRequest: entry => logs.push(entry) } });
   assert.ok(router instanceof http.Server, 'createRouter returns a node http.Server');
   assert.equal(router.listening, false, 'createRouter must not listen itself');
   t.after(track(router));

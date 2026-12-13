@@ -23,7 +23,7 @@ for (const mode of ['json','sse','gzip','messages']) test('virtual key substitut
   else res.end(text);
  }));
  const logs=[];
- const url = await listen(t,createRouter(config(upstream,mode === 'messages'?'x-api-key':'bearer'),{logger:r=>logs.push(r)}));
+ const url = await listen(t,createRouter(config(upstream,mode === 'messages'?'x-api-key':'bearer'),{logStore:{recordRequest:r=>logs.push(r)}}));
  const response = await fetch(url + (mode==='messages'?'/v1/messages':'/v1/responses'),{method:'POST',headers:mode==='messages'?{'x-api-key':virtual}:{authorization:'Bearer '+virtual},body:JSON.stringify({model:'model',input:'hello'})});
  assert.equal(response.status,200);
  const body = await response.text();

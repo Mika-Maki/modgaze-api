@@ -159,9 +159,9 @@ test('navigation during state fetch preserves only the new page draft', async ()
 
 test('saving settings refreshes that form while retaining other settings drafts', async () => {
   const settings = form('settings');
-  const audit = form('settings-audit');
+  const audit = form('settings-request-ip');
   const limits = form('settings-admin-limits');
-  const h = await draftHarness([settings, audit, limits], [form('settings'), form('settings-audit'), form('settings-admin-limits')]);
+  const h = await draftHarness([settings, audit, limits], [form('settings'), form('settings-request-ip'), form('settings-admin-limits')]);
   h.document.activeElement = null;
   await h.loadState({ preserveDrafts: true, savedForm: settings });
   assert.notEqual(h.visible[0], settings);

@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import zlib from 'node:zlib';
+import { logText } from './request-trace.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readRawConfig, validateStartupConfig } from './config.mjs';
 import { createRouter } from './router.mjs';
-import { createRequestAuditLog } from './request-audit-log.mjs';
+import { openLogStore } from './log-store.mjs';
+import { resolvedCredentials, secretRedactor } from './secrets.mjs';
 import { createMetrics } from './metrics.mjs';
 import { createAdmin } from './admin.mjs';
 import { createTLSListener } from './tls.mjs';
@@ -38,23 +42,23 @@ try {
   const adminPortEnv = process.env.MODGAZE_ADMIN_PORT ?? process.env.MODELROUTER_ADMIN_PORT;
   const startupOptions = { adminEnabled, adminPort: adminPortArg ?? (adminPortEnv ? Number(adminPortEnv) : undefined) };
   const { resolved, compiled, adminPort, adminHost, tls, adminTLS } = await validateStartupConfig(raw, path, startupOptions);
+  if (!zlib.zstdCompressSync || !zlib.zstdDecompressSync) {
+    throw Object.assign(new Error('Zstandard unavailable'), { code: 'LOG_STARTUP' });
+  }
   if (check) {
     console.log(JSON.stringify({ valid: true, groups: compiled.groups.length, models: compiled.groups.reduce((n, g) => n + g.models.length, 0), adminPort: adminEnabled ? adminPort : null, httpsPort: tls?.port ?? null, adminHttpsPort: adminTLS?.port ?? null }));
   } else {
     const metrics = createMetrics();
+    let redact = secretRedactor(resolvedCredentials(resolved));
+    const logStore = await openLogStore({ directory: resolve(runDir, 'logs'), legacy: { runDir, redact } })
+      .catch(() => { throw Object.assign(new Error('Log startup failed'), { code: 'LOG_STARTUP' }); });
     const responseScope = await openResponseLedger({ directory: resolve(runDir, 'response-scope') });
     const tokenUsageStore = createTokenUsageStore({ directory: resolve(runDir, 'token-usage') });
-    const requestAuditLog = await createRequestAuditLog(resolve(runDir, 'request-audit')).catch(() => {
-      console.error(JSON.stringify({ event: 'request_audit_log_error' }));
-      return null;
-    });
-    let currentCompiled = compiled;
-    const logger = record => { if (currentCompiled.accessLog === true) console.log(JSON.stringify(record)); };
-    const server = createRouter(resolved, { logger, responseScope, tokenUsageStore, onRequest: metrics.record, onAudit: entry => requestAuditLog?.record({ event: 'audit', ...entry }) });
+    const server = createRouter(resolved, { logStore, responseScope, tokenUsageStore, onRequest: metrics.record });
     const secureServer = tls ? createTLSListener(server, tls) : null;
     async function reload(next) {
       const result = server.reload(next);
-      currentCompiled = result.compiled;
+      redact = secretRedactor(resolvedCredentials(next));
       if (secureServer) { secureServer.requestTimeout = server.requestTimeout; secureServer.headersTimeout = server.headersTimeout; }
       return { groups: result.groups, models: result.models };
     }
@@ -62,7 +66,12 @@ try {
     const store = new ConfigStore({ configPath: path, backupDir: resolve(runDir, 'backups'), reload });
     store.startupOptions = startupOptions;
     const expiryCleaner = createMRExpiryCleaner(store, {
-      onRemoved: removed => console.log(JSON.stringify({ event: 'mr_keys_expired', count: removed.length, groups: [...new Set(removed.map(entry => entry.group))] })),
+      onRemoved(removed) {
+        for (const { group, keyId } of removed) logStore.record({
+          kind: 'admin', requestId: randomUUID(), time: Date.now(), action: 'key.expire', ok: true,
+          target: logText(group + '/virtual/' + keyId, redact),
+        });
+      },
       onError: () => console.error(JSON.stringify({ event: 'mr_expiry_cleanup_error' })),
     });
     await expiryCleaner.run().catch(() => console.error(JSON.stringify({ event: 'mr_expiry_cleanup_error' })));
@@ -76,9 +85,9 @@ try {
       finishingShutdown = true;
       clearTimeout(shutdownTimer);
       try {
-        // A security-log failure must not skip draining ownership and usage data.
+        // A log failure must not skip draining ownership and usage data.
         const closed = await Promise.allSettled([
-          admin?.closeSecurityLog(), requestAuditLog?.close(), responseScope.close(), tokenUsageStore.close(),
+          logStore.close(), responseScope.close(), tokenUsageStore.close(),
         ]);
         if (closed.some(result => result.status === 'rejected')) throw new Error('Storage close failed');
         process.exit(0);
@@ -140,12 +149,11 @@ try {
             allowedHosts: raw.adminAllowedHosts ?? [],
             publicOrigin: raw.adminPublicOrigin,
             trustedProxy: raw.adminTrustedProxy,
-            closeSecurityLogOnClose: false,
+            logStore, logRedactor: redact,
             routerPort: () => server.address()?.port ?? compiled.port,
             reload,
             metrics,
             tokenUsageStore,
-            requestAudit: server.requestAudit,
           });
           await new Promise((resolveListen, rejectListen) => {
             admin.once('error', rejectListen);
@@ -168,7 +176,6 @@ try {
           console.error(JSON.stringify({ event: 'admin_error', code: error.code ?? 'UNKNOWN' }));
           try { admin?.closeAllConnections(); admin?.close(); } catch {}
           try { secureAdmin?.closeAllConnections(); secureAdmin?.close(); } catch {}
-          try { await admin?.closeSecurityLog(); } catch {}
           admin = null; secureAdmin = null;
           if (adminTLS) {
             server.closeAllConnections(); server.close();
@@ -187,6 +194,7 @@ try {
   const code = typeof error?.code === 'string' ? error.code : null;
   const port = Number.isSafeInteger(error?.port) ? error.port : null;
   const message = error instanceof SyntaxError ? 'Invalid configuration JSON'
+    : code === 'LOG_STARTUP' ? 'Cannot open local log store. Check run/logs permissions, disk space and Node.js Zstandard support'
     : code === 'ENOENT' ? 'Config missing; run npm run import first'
       : code === 'EADDRINUSE' ? 'Port already in use; another instance may be running (npm run service:status, stop it with npm run service:stop)'
         : code === 'EACCES' ? 'Permission denied listening on the configured port'

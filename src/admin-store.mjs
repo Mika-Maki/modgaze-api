@@ -7,7 +7,7 @@ import {
 import { PROTOCOLS } from './router.mjs';
 import { normalizeGroupRateLimits, normalizeRateLimits } from './rate-limit.mjs';
 import { normalizeMRExpiresAt } from './key-expiry.mjs';
-import { normalizeAuditConfig } from './request-audit.mjs';
+import { logConfigFrom } from './log-config.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
 import { normalizePricing, normalizeBillingLimits } from './billing.mjs';
 import { availableRoutes } from './merged-group.mjs';
@@ -199,9 +199,8 @@ export function sanitizeSettings(raw, compiled, runtime = {}) {
     rateLimits: normalizeRateLimits(compiled.rateLimits ?? raw.rateLimits),
     upstreamTimeoutMs: compiled.upstreamTimeoutMs,
     requestTimeoutMs: compiled.requestTimeoutMs,
-    accessLog: compiled.accessLog === true,
     legacyZstd: Boolean(raw.zstdRequestOrigins?.length),
-    audit: normalizeAuditConfig(compiled.audit ?? raw.audit),
+    logging: compiled.logging ?? logConfigFrom(raw),
     groups: raw.groups.length,
     activeGroups: raw.groups.filter(group => group.enabled !== false).length,
     models: raw.groups.reduce((total, group) => total + (group.models?.length ?? 0), 0),
@@ -247,10 +246,8 @@ export function friendlyError(error) {
     [/Invalid listen address/i, '监听地址或端口无效'],
     [/Invalid maxBodyBytes/i, '最大请求体大小无效'],
     [/Invalid maxResponseBytes/i, '最大响应体大小无效'],
-    [/requestAudit\.trustedProxies/i, '审计可信代理必须是精确 IP 地址，不接受 CIDR、主机名或端口'],
-    [/requestAudit\.maxEntries/i, '审计内存条数必须在 1–2000 之间'],
-    [/requestAudit\.maxPromptChars/i, '审计 System Prompt 字符上限必须在 1–65536 之间'],
-    [/requestAudit/i, '审计配置无效：检查字段名称、布尔开关及 IP 来源'],
+    [/logging\.trustedProxies/i, '可信代理必须填写完整 IP 地址'],
+    [/Invalid logging/i, '日志配置无效，请检查 IP 来源和记录开关'],
     [/rateLimits/i, '限流配置无效：仅支持已知字段及有效的非负安全整数'],
     [/tokenLimits|token limits/i, 'Token 限额无效：仅支持已知字段及有效的非负安全整数，0 表示不限'],
     [/Invalid requestTimeoutMs/i, '总请求超时无效'],

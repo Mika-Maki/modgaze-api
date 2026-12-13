@@ -39,7 +39,6 @@ function buildConfig() {
     maxBodyBytes: 67108864,
     upstreamTimeoutMs: 120000,
     requestTimeoutMs: 600000,
-    accessLog: false,
     groups: [{
       id: 'default',
       name: 'Placeholder provider',

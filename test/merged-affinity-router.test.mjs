@@ -108,7 +108,7 @@ test('resource, expanded-body and quota refusals leave affinity capacity availab
   const events = [];
   let denied = true;
   const f = await fixture(t, {routerOptions:{
-    logger:event => events.push(event),
+    logStore: { recordRequest: event => events.push(event) },
     tokenUsageStore:{ check() { if (denied) throw Object.assign(new Error('Quota exhausted'), {status:429}); } },
   }});
   const group = f.raw.groups[0];
@@ -123,11 +123,11 @@ test('resource, expanded-body and quota refusals leave affinity capacity availab
   f.router.reload(f.raw);
   assert.equal((await f.send('quota')).status, 429);
   assert.equal(f.calls.length, 0);
-  assert.deepEqual(events.map(event => [event.affinity_entries, event.affinity_rejected_before_send]), [[0,1],[0,1],[0,1]]);
-  assert.equal(events[1].upstream_bytes, 0);
-  assert.equal(events[1].request_expansion_limit, 70);
+  assert.deepEqual(events.map(event => [event.affinity.entries, event.affinity.rejectedBeforeSend]), [[0,true],[0,true],[0,true]]);
+  assert.equal(events[1].bodyBytes.upstream, 0);
+  assert.equal(events[1].bodyBytes.limit, 70);
   denied = false;
   assert.equal((await f.send('quota')).status, 200);
-  assert.equal(events.at(-1).affinity_entries, 1);
-  assert.equal(events.at(-1).affinity_rejected_before_send, 0);
+  assert.equal(events.at(-1).affinity.entries, 1);
+  assert.equal(events.at(-1).affinity.rejectedBeforeSend, false);
 });

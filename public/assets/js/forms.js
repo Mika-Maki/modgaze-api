@@ -506,7 +506,6 @@ export async function handleSubmit(event) {
         maxResponseBytes: responseBytesFromForm(fd),
         upstreamTimeoutMs: Number(value(fd, 'upstreamTimeoutMs')),
         requestTimeoutMs: Number(value(fd, 'requestTimeoutMs')),
-        accessLog: Boolean(form.querySelector('[name="accessLog"]')?.checked),
       };
       const result = await api('/api/settings', { method: 'PATCH', body });
       await loadState({ preserveDrafts: true, savedForm: form });
@@ -519,29 +518,17 @@ export async function handleSubmit(event) {
     });
     return;
   }
-  if (kind === 'settings-audit') {
+  if (kind === 'settings-request-ip') {
     await withForm(form, async () => {
-      const fields = {};
-      for (const name of ['requestIp', 'inputTokens', 'outputTokens', 'systemPrompt', 'reasoningTokens', 'model', 'group', 'key']) {
-        fields[name] = Boolean(form.querySelector('[name="fields.' + name + '"]')?.checked);
-      }
-      const bounded = (name, min, max) => {
-        const text = value(fd, name);
-        const number = Number(text);
-        if (!text || !Number.isSafeInteger(number) || number < min || number > max) { const error = new Error(({ maxEntries: '最多保留记录数', maxPromptChars: 'System Prompt 字符上限' }[name] || name) + ' 必须是 ' + min + '–' + max + ' 的整数'); error.field = name; throw error; }
-        return number;
-      };
       const ipSource = value(fd, 'ipSource');
-      if (!['cloudflare', 'socket', 'x-forwarded-for'].includes(ipSource)) throw fieldError('ipSource', '请选择有效的 Request IP 来源');
-      const audit = {
-        enabled: Boolean(form.querySelector('[name="enabled"]')?.checked), fields, ipSource,
-        trustedProxies: listOf(fd.get('trustedProxies')),
-        maxEntries: bounded('maxEntries', 1, 2000),
-        maxPromptChars: bounded('maxPromptChars', 1, 65536),
+      if (!['cloudflare', 'socket', 'x-forwarded-for'].includes(ipSource)) throw fieldError('ipSource', '请选择有效的 IP 来源');
+      const logging = {
+        requestIp: Boolean(form.querySelector('[name="requestIp"]')?.checked),
+        ipSource, trustedProxies: listOf(fd.get('trustedProxies')),
       };
-      await api('/api/settings', { method: 'PATCH', body: { audit } });
+      await api('/api/settings', { method: 'PATCH', body: { logging } });
       await loadState({ preserveDrafts: true, savedForm: form });
-      toast('请求审计已保存并热生效');
+      toast('IP 设置已保存');
     });
     return;
   }

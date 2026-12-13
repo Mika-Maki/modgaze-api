@@ -82,7 +82,7 @@ function handleKeydown(event) {
   if (event.key === '/' && !app.modal && app.authenticated) {
     const tag = String(document.activeElement?.tagName || '').toLowerCase();
     if (['input', 'textarea', 'select'].includes(tag)) return;
-    const search = document.querySelector('[data-filter="group-search"], [data-filter="key-search"]');
+    const search = document.querySelector('[data-filter="group-search"], [data-filter="key-search"], [data-log-search]');
     if (search) { event.preventDefault(); search.focus(); }
   }
 }

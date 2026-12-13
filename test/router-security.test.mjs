@@ -48,7 +48,7 @@ async function fixture(t, configure = () => {}, handler = (req, res, call) => {
   const upstreamOrigin = await listen(upstream);
   const config = { host: '127.0.0.1', port: 0, requestTimeoutMs: 3000, upstreamTimeoutMs: 2500, groups: [{ id: 'security-a', apiKeys: [A, B], virtualApiKeys: [V], upstreamApiKey: 'security-upstream', routes: { responses: { baseURL: upstreamOrigin + '/v1' }, chat: { baseURL: upstreamOrigin + '/v1' }, messages: { baseURL: upstreamOrigin + '/v1' } }, models: [{ id: model, maxOutputTokens: 100 }] }] };
   configure(config, upstreamOrigin);
-  const router = createRouter(config, { logger: event => logs.push(event), onRequest: event => metrics.push(event) });
+  const router = createRouter(config, { logStore: { recordRequest: event => logs.push(event) }, onRequest: event => metrics.push(event) });
   cleanup(t, router);
   const origin = await listen(router);
   return { config, calls, logs, metrics, router, origin, upstreamOrigin };

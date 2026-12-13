@@ -18,6 +18,9 @@ const AUDIT_LABELS = {
   'settings.update': '更新设置', 'config.import': '导入配置', 'config.reload': '重载配置',
   'config.export': '导出配置', 'config.export_denied': '导出失败',
   'backup.create': '创建备份', 'backup.restore': '恢复备份', 'backup.delete': '删除备份', 'backup.download': '下载脱敏备份',
+  'logs.export': '导出日志', 'token_backup.create': '备份账本', 'token_backup.download': '下载账本备份',
+  'chat.settle': 'Chat 补账', 'key.expire': '清理过期密钥', 'auth.status': '检查登录状态',
+  'api': '管理接口', 'document': '管理页面', 'other': '其他请求',
   'service.restart': '重启服务', 'stats.reset': '重置统计',
 };
 const app = {
@@ -370,9 +373,10 @@ function updateChrome() {
       parts.push('<a class="crumb-link" href="#/groups">上游分组</a><span class="sep">/</span>');
       parts.push('<span class="current">' + esc(findGroup(route.id)?.name || route.id || '分组') + '</span>');
     } else if (route.name === 'keys') parts.push('<span class="current">本地密钥</span>');
+    else if (route.name === 'logs') parts.push('<span class="current">日志</span>');
     else if (route.name === 'system') {
       const systemTab = route.tab || 'general';
-      const label = { general: '系统设置', backups: '备份与恢复', config: '配置导入导出', audit: '审计日志' }[systemTab] || '系统与维护';
+      const label = { general: '系统设置', backups: '备份与恢复', config: '配置导入导出' }[systemTab] || '系统与维护';
       parts.push('<a class="crumb-link" href="#/system/general">系统与维护</a><span class="sep">/</span><span class="current">' + label + '</span>');
     }
     crumbs.innerHTML = parts.length ? parts.join('') : '<span>概览</span>';

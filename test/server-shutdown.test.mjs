@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -8,8 +9,8 @@ import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-for (const failSync of ['', 'admin-security', 'request-audit']) {
-  test(`shutdown drains request audit and both ledgers with ${failSync || 'successful'} log sync`, { timeout: 15000 }, async t => {
+for (const failSync of ['', 'logs']) {
+  test(`shutdown drains shared logs and both ledgers with ${failSync || 'successful'} log sync`, { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'modgaze-shutdown-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     for (const name of ['src', 'scripts', 'package.json']) {
@@ -104,16 +105,20 @@ if (process.env.FAIL_LOG_SYNC) {
     })).trim().split('\n');
     assert.ok(closed.includes('response-scope.sqlite'), 'response ownership ledger must close');
     assert.ok(closed.includes('usage.sqlite'), 'token usage ledger must close');
-    assert.match(stdout, /"event":"request"/);
-    assert.doesNotMatch(stdout + stderr, /synthetic-audit-body|"event":"audit"/);
-    const auditDir = join(dir, 'run', 'request-audit');
-    const slots = await readdir(auditDir);
-    const entries = (await Promise.all(slots.map(slot => readFile(join(auditDir, slot), 'utf8'))))
-      .join('').trim().split('\n').map(line => JSON.parse(line));
-    assert.ok(entries.some(entry => entry.event === 'audit' && entry.systemPrompt?.includes('synthetic-audit-body')));
-    if (failSync) {
-      assert.match(stderr, failSync === 'admin-security' ? /admin_security_log_error/ : /request_audit_log_error/);
-      assert.match(stderr, /storage_shutdown_error/);
-    }
+    assert.ok(closed.includes('logs.sqlite'), 'the shared log database must close');
+    assert.doesNotMatch(stdout + stderr, /synthetic-audit-body|"event":"(?:request|audit)"/);
+    const files = await readdir(join(dir, 'run'));
+    assert.ok(!files.includes('request-audit') && !files.includes('admin-security'));
+    const db = new DatabaseSync(join(dir, 'run/logs/logs.sqlite'), { readOnly: true });
+    const entries = db.prepare('SELECT payload FROM logs ORDER BY seq').all()
+      .map(row => JSON.parse(Buffer.from(row.payload).toString()));
+    db.close();
+    assert.doesNotMatch(JSON.stringify(entries), /synthetic-audit-body|fixture-key|fixture-upstream/);
+    const call = entries.find(entry => entry.kind === 'request');
+    assert.equal(call.requestId, response.headers.get('x-amerge-request-id'));
+    assert.equal(call.billing.state, 'unpriced');
+    assert.equal(call.billing.tokens.totalTokens, 2);
+    assert.ok(entries.some(entry => entry.kind === 'security' && entry.status === 409));
+    if (failSync) assert.match(stderr, /storage_shutdown_error/);
   });
 }

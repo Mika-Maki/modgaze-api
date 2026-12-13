@@ -7,6 +7,7 @@ function openCommandPalette() {
     { id: 'overview', label: '打开概览', icon: 'overview', hint: 'G O' },
     { id: 'groups', label: '打开上游分组', icon: 'groups', hint: 'G G' },
     { id: 'keys', label: '打开本地密钥', icon: 'key', hint: 'G K' },
+    { id: 'logs', label: '打开日志', icon: 'clock' },
     { id: 'system', label: '打开系统与维护', icon: 'settings', hint: 'G S' },
     { id: 'new-group', label: '新建上游分组', icon: 'plus' },
     { id: 'create-backup', label: '立即创建配置备份', icon: 'archive' },

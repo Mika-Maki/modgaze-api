@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { assertLabel, findKeyEntry, friendlyError, groupById, httpError, resolvedGroupById, sanitizeSettings } from './admin-store.mjs';
 import { readJson, sendJson, sendText } from './admin-http.mjs';
 import { readBackup as readBackupFile, validateStartupConfig } from './config.mjs';
-import { normalizeAuditConfig } from './request-audit.mjs';
+import { normalizeLogConfig } from './log-config.mjs';
 import { normalizeRateLimits } from './rate-limit.mjs';
 import { normalizeTokenLimits } from './token-usage.mjs';
 import { normalizeBillingLimits } from './billing.mjs';
@@ -17,7 +17,7 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 // Read-only dashboards and mutating system actions share the same session/CSRF gate.
 export function createSystemRoutes(context) {
   const {
-    store, metrics, requestAudit, tokenUsageStore, audit, auditEvent, serviceStatus, statePayload, runtimeInfo,
+    store, metrics, tokenUsageStore, auditEvent, serviceStatus, statePayload, runtimeInfo,
     currentAdminPort, routerPort, configWarnings, incomingConfig,
     readAuthJson, restartRequired, projectRoot, backupDir, auth, acquirePasswordSlot,
   } = context;
@@ -52,16 +52,6 @@ export function createSystemRoutes(context) {
         sendJson(res, 200, { ok: true, usage, ...(keyId ? { tokenLimits, billingLimits } : {}) });
         return true;
       }
-      if (parts[1] === 'requests' && method === 'GET') {
-        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
-        sendJson(res, 200, { ok: true, requests: metrics.snapshot().recent.slice(0, limit) });
-        return true;
-      }
-      if (parts[1] === 'audit' && method === 'GET') { sendJson(res, 200, { ok: true, audit: audit.slice(0, 200) }); return true; }
-      if (parts[1] === 'request-audit' && method === 'GET') {
-        sendJson(res, 200, { ok: true, ...requestAudit.snapshot(url.searchParams.has('ip') ? { ip: url.searchParams.get('ip') } : {}) });
-        return true;
-      }
       if (parts[1] === 'backups' && method === 'GET') { sendJson(res, 200, { ok: true, backups: await store.listBackups() }); return true; }
       if (parts[1] === 'settings' && method === 'GET') {
         const snapshot = await store.readVersioned();
@@ -79,7 +69,7 @@ export function createSystemRoutes(context) {
 
     if (parts[1] === 'settings' && method === 'PATCH' && parts.length === 2) {
       const body = await readJson(req);
-      const allowed = new Set(['host', 'port', 'adminPort', 'maxBodyBytes', 'maxResponseBytes', 'rateLimits', 'upstreamTimeoutMs', 'requestTimeoutMs', 'accessLog', 'audit']);
+      const allowed = new Set(['host', 'port', 'adminPort', 'maxBodyBytes', 'maxResponseBytes', 'rateLimits', 'upstreamTimeoutMs', 'requestTimeoutMs', 'logging']);
       for (const key of Object.keys(body)) if (!allowed.has(key)) throw httpError(400, '未知设置项：' + key);
       if (body.host !== undefined && (typeof body.host !== 'string' || !body.host.trim() || body.host.length > 255)) throw httpError(400, '监听地址无效');
       if (body.port !== undefined && (!Number.isSafeInteger(body.port) || body.port < 1 || body.port > 65535)) throw httpError(400, '路由端口必须在 1-65535 之间');
@@ -89,7 +79,6 @@ export function createSystemRoutes(context) {
         if (body[field] !== undefined && (!Number.isSafeInteger(body[field]) || body[field] < 1000 || body[field] > 24 * 60 * 60 * 1000)) throw httpError(400, field + ' 必须在 1 秒到 24 小时之间');
       }
       if (body.maxResponseBytes !== undefined && (!Number.isSafeInteger(body.maxResponseBytes) || body.maxResponseBytes <= 0)) throw httpError(400, 'maxResponseBytes 必须是正安全整数');
-      if (body.accessLog !== undefined && typeof body.accessLog !== 'boolean') throw httpError(400, 'accessLog 必须是布尔值');
       const effectiveAdminPort = body.adminPort ?? currentAdminPort();
       if (body.port !== undefined && Number(body.port) === Number(effectiveAdminPort)) throw httpError(400, '路由端口与管理台端口不能相同');
       let beforeCompiled = null;
@@ -97,13 +86,12 @@ export function createSystemRoutes(context) {
       const result = await store.update((raw, before) => {
         beforeCompiled = before.compiled;
         adminBefore = Number.isInteger(raw.adminPort) ? raw.adminPort : currentAdminPort();
-        for (const key of allowed) if (!['rateLimits', 'audit'].includes(key) && body[key] !== undefined) raw[key] = body[key];
-        if (body.audit !== undefined) {
-          if (!isObject(body.audit)) throw httpError(400, 'audit 必须是 JSON 对象');
-          // Validate the patch before merging; null/unknown fields must not be hidden.
-          normalizeAuditConfig(body.audit);
-          const current = before.compiled.audit;
-          raw.audit = normalizeAuditConfig({ ...current, ...body.audit, fields: { ...current.fields, ...body.audit.fields } });
+        for (const key of allowed) if (!['rateLimits', 'logging'].includes(key) && body[key] !== undefined) raw[key] = body[key];
+        if (body.logging !== undefined) {
+          if (!isObject(body.logging)) throw httpError(400, 'logging 必须是 JSON 对象');
+          raw.logging = normalizeLogConfig({ ...before.compiled.logging, ...body.logging });
+          delete raw.audit;
+          delete raw.accessLog;
         }
         if (body.rateLimits !== undefined) {
           if (!isObject(body.rateLimits)) throw httpError(400, 'rateLimits 必须是 JSON 对象');
@@ -119,7 +107,6 @@ export function createSystemRoutes(context) {
         if (effectivePort === effectiveAdmin) throw httpError(400, '路由端口与管理台端口不能相同');
         return true;
       }, { label: 'settings.update' });
-      requestAudit.configure(result.compiled.audit);
       auditEvent('settings.update', Object.keys(body).join(','), true);
       const restart = restartRequired(result.before ?? { compiled: beforeCompiled }, result, adminBefore, Number.isInteger(result.raw.adminPort) ? result.raw.adminPort : currentAdminPort());
       sendJson(res, 200, { ok: true, summary: result.summary, backup: result.backup, settings: sanitizeSettings(result.raw, result.compiled, runtimeInfo()), restartRequired: restart });

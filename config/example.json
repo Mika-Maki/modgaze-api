@@ -2,10 +2,14 @@
   "host": "127.0.0.1",
   "port": 8787,
   "adminPort": 8788,
+  "logging": {
+    "requestIp": true,
+    "ipSource": "cloudflare",
+    "trustedProxies": ["127.0.0.1", "::1"]
+  },
   "maxBodyBytes": 67108864,
   "upstreamTimeoutMs": 120000,
   "requestTimeoutMs": 600000,
-  "accessLog": false,
   "groups": [
     {
       "id": "example",

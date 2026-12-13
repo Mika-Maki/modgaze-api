@@ -13,7 +13,7 @@ async function listen(t, server) {
   return 'http://127.0.0.1:'+server.address().port;
 }
 async function fixture(t, options={}) {
-  const calls=[], ledger=[];
+  const calls=[], ledger=[], logs=[];
   const origin = await listen(t, http.createServer(async (req,res) => {
     let text=''; for await (const chunk of req) text+=chunk;
     const call={path:req.url, headers:req.headers, body:JSON.parse(text)}; calls.push(call);
@@ -24,9 +24,9 @@ async function fixture(t, options={}) {
   }));
   const routes=Object.fromEntries(['chat','embeddings','images','google'].map(p => [p,{baseURL:origin+(p==='google'?'/gateway/v1beta':'/v1'), ...(options.auth && p==='google'?{auth:options.auth}:{})}]));
   const model={id:'local',upstreamModel:'provider-model',maxInputTokens:12345,maxOutputTokens:42,supportedProtocols:['embeddings','images','google'],...options.model};
-  const server=createRouter({audit:{enabled:true,fields:{systemPrompt:true}}, groups:[{id:'fixture',virtualApiKeys:[client],upstreamApiKey:secret,routes,models:[model]}]}, {tokenUsageStore:{record:entry=>{ledger.push(entry);}}});
+  const server=createRouter({groups:[{id:'fixture',virtualApiKeys:[client],upstreamApiKey:secret,routes,models:[model]}]}, {logStore:{recordRequest:entry=>logs.push(entry)},tokenUsageStore:{record:entry=>{ledger.push(entry);}}});
   const router=await listen(t,server);
-  return {calls, ledger, server, get:p=>fetch(router+p,{headers:{'x-goog-api-key':client}}),post:(p,body,headers={})=>fetch(router+p,{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':client,...headers},body:JSON.stringify(body)})};
+  return {calls, ledger, logs, server, get:p=>fetch(router+p,{headers:{'x-goog-api-key':client}}),post:(p,body,headers={})=>fetch(router+p,{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':client,...headers},body:JSON.stringify(body)})};
 }
 for (const [protocol, native] of [['embeddings',{input:['one','two'],dimensions:12}],['images',{prompt:'sample',size:'1024x1024'}]]) test(protocol+' routes JSON without generation token fields', async t=>{
   const f=await fixture(t); const res=await f.post(paths[protocol],{model:'local',...native}); assert.equal(res.status,200); await res.json();
@@ -36,7 +36,10 @@ test('native Google uses a scoped action URL, authenticates via header, and acco
   const f=await fixture(t,{model:{upstreamModel:'models/gemini-2.0'}});const body={contents:[{parts:[{text:'hello'},{inlineData:{mimeType:'image/png',data:'AA=='}}]}],systemInstruction:{parts:[{text:'system'}]}};
   const r=await f.post(paths.google,body);assert.equal(r.status,200);assert.deepEqual((await r.json()).usageMetadata,usageMetadata);
   assert.deepEqual(f.calls[0].body,{...body,generationConfig:{maxOutputTokens:42}});assert.equal(f.calls[0].path,'/gateway/v1beta/models/gemini-2.0:generateContent');assert.equal(f.calls[0].headers['x-goog-api-key'],secret);assert.ok(!f.calls[0].headers.authorization);assert.ok(!f.calls[0].headers['x-api-key']);
-  assert.deepEqual(f.ledger[0].usage,{inputTokens:10,outputTokens:3,cachedTokens:2,totalTokens:17});const audit=f.server.requestAudit.snapshot().entries[0];assert.equal(audit.systemPrompt,'system');assert.equal(audit.reasoningTokens,4);
+  assert.deepEqual(f.ledger[0].usage,{inputTokens:10,outputTokens:3,cachedTokens:2,totalTokens:17});
+  assert.equal(f.logs[0].usage.reasoningTokens, 4);
+  assert.equal(f.logs[0].forwardedModel, 'gemini-2.0');
+  assert.doesNotMatch(JSON.stringify(f.logs), /system|hello|AA==/);
   assert.equal(upstreamURL('https://example.invalid/p','/v1beta/models/x:generateContent').pathname,'/p/v1beta/models/x:generateContent');
 });
 test('Google streamGenerateContent selects SSE once; configured bearer overrides native auth',async t=>{

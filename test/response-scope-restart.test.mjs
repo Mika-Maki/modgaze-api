@@ -22,7 +22,7 @@ async function launch(dir) {
       const event = JSON.parse(line);
       if (event.event === 'listening') return {
         base:'http://127.0.0.1:'+event.port,
-        async stop() { child.kill('SIGTERM'); const [status] = await exited; assert.equal(status,0); },
+        async stop() { child.kill('SIGTERM'); const [status] = await exited; assert.equal(status,0,diagnostics); },
       };
     }
     throw new Error('Router exited before listening: '+diagnostics);
@@ -31,7 +31,12 @@ async function launch(dir) {
 
 test('the production router restores only genuine, owner- and route-bound Responses IDs after process restart', {timeout:30000}, async t => {
   const dir=await mkdtemp(join(tmpdir(),'modgaze-response-restart-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  let current;
+  t.after(async () => {
+    // All durable stores must be closed before unlinking their directories.
+    try { if (current) await current.stop(); }
+    finally { await rm(dir, {recursive:true, force:true}); }
+  });
   await cp(new URL('../src/',import.meta.url),join(dir,'src'),{recursive:true});
   await cp(new URL('../scripts/',import.meta.url),join(dir,'scripts'),{recursive:true});
   await cp(new URL('../package.json',import.meta.url),join(dir,'package.json'));
@@ -50,7 +55,7 @@ test('the production router restores only genuine, owner- and route-bound Respon
   const [owner,other]=['mr-test-scope-owner','mr-test-scope-other'];
   const config={host:'127.0.0.1',port:0,groups:[{id:'primary',virtualApiKeys:[owner,other],upstreamApiKey:'upstream-test-one',routes:{responses:{baseURL:'http://127.0.0.1:'+upstream.address().port+'/v1'}},models:[{id:'local',responseCompatibility:true}]}]};
   const save=()=>writeFile(join(dir,'local.json'),JSON.stringify(config),{mode:0o600});
-  await save(); let current=await launch(dir); t.after(async()=>{ if(current) await current.stop(); });
+  await save(); current=await launch(dir);
   async function restart(){ const old=current; current=null; await old.stop(); current=await launch(dir); }
   async function request(key, path, body) {
     const res=await fetch(current.base+'/v1/responses'+path,{method:body?'POST':'GET',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:body?JSON.stringify({model:'local',...body}):undefined,signal:AbortSignal.timeout(5000)});

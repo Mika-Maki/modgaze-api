@@ -37,7 +37,8 @@ test('Responses instructions only reach upstream; JSON/SSE, saved GET after relo
     else{res.setHeader('content-type','application/json');res.end(JSON.stringify(response));}
   }));
   const cfg=systemPrompt=>({audit:{enabled:true,fields:{systemPrompt:true}},groups:[{id:'g',apiKeys:['client-prompt-test'],routes:{responses:{baseURL:upstream}},models:[{id:'model',systemPrompt}]}]});
-  const router=createRouter(cfg(prompt)), base=await listen(t,router), headers={authorization:'Bearer client-prompt-test','content-type':'application/json'};
+  const logs = [];
+  const router=createRouter(cfg(prompt), {logStore: {recordRequest: entry => logs.push(entry)}}), base=await listen(t,router), headers={authorization:'Bearer client-prompt-test','content-type':'application/json'};
   const post=async extras=>fetch(base+'/v1/responses',{method:'POST',headers,body:JSON.stringify({model:'model',input:'hi',...extras})});
   for(const [extras,expected] of [[{},null],[{instructions:''},''],[{instructions:'caller'},'caller']]) {
     const res=await post(extras); assert.equal(res.status,200);assert.equal((await res.json()).instructions,expected);
@@ -48,5 +49,6 @@ test('Responses instructions only reach upstream; JSON/SSE, saved GET after relo
   router.reload(cfg('new synthetic prompt'));
   assert.equal((await(await fetch(base+'/v1/responses/resp_prompt_test',{headers})).json()).instructions,'caller');
   for(const path of ['/v1/models','/v1/models/model'])assert.ok(!(await(await fetch(base+path,{headers})).text()).includes('new synthetic prompt'));
-  assert.ok(!JSON.stringify(router.requestAudit.snapshot()).includes(prompt));
+  assert.equal(logs.length, 7);
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic router instruction|new synthetic prompt|caller/);
 });

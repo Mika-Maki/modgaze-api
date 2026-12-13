@@ -14,6 +14,7 @@ function renderHub({ loading = false } = {}) {
   const entries = [
     ['上游分组', '#/groups', `${groups.length} 组`],
     ['本地密钥', '#/keys', `${summary.virtualKeys || 0} 枚`],
+    ['调用日志', '#/logs', '请求与计费'],
     ['系统设置', '#/system/general', '监听与路由'],
     ['配置备份', '#/system/backups', `${(data.backups || []).length} 份备份`],
   ];

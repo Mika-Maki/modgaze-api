@@ -227,7 +227,7 @@ async function copyKey(keyId) {
 }
 
 async function resetStats() {
-  const ok = await confirmModal({ title: '重置统计', message: '清空当前进程的请求计数、延迟分布与最近请求记录。配置和密钥不受影响。', confirmLabel: '重置统计', danger: true });
+  const ok = await confirmModal({ title: '重置统计', message: '清空当前进程的请求计数和延迟统计。历史日志、用量和费用将保留。', confirmLabel: '重置统计', danger: true });
   if (!ok) return;
   const result = await api('/api/stats/reset', { method: 'POST', body: {} });
   app.stats = result.stats;
@@ -336,6 +336,7 @@ async function runCommand(command) {
   if (command === 'overview') return navigate('#/overview');
   if (command === 'groups') return navigate('#/groups');
   if (command === 'keys') return navigate('#/keys');
+  if (command === 'logs') return navigate('#/logs');
   if (command === 'system') return navigate('#/system/general');
   if (command === 'new-group') return openCreateGroupModal();
   if (command === 'create-backup') return openBackupModal();

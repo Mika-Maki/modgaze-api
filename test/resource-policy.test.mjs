@@ -30,7 +30,7 @@ async function fixture(t) {
   const listen=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve('http://127.0.0.1:'+server.address().port)));
   const upstreamURL=await listen(upstream);
   const config={requestTimeoutMs:3000,groups:[{id:'shared',virtualApiKeys:['tenant-a','tenant-b'],upstreamApiKey:'synthetic-upstream',routes:Object.fromEntries(Object.keys(paths).map(p=>[p,{baseURL:upstreamURL}])),models:[{id:model}]}]};
-  const router=createRouter(config,{logger:entry=>logs.push(entry)});const origin=await listen(router);
+  const router=createRouter(config,{logStore:{recordRequest:entry=>logs.push(entry)}});const origin=await listen(router);
   t.after(async()=>{for(const server of [router,upstream]){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}});
   const send=async(protocol,extra,key='tenant-b',suffix='')=>{const response=await fetch(origin+paths[protocol]+suffix,{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({model,...extra})});return {status:response.status,body:await response.json()};};
   return {calls,logs,config,router,send};

@@ -1,7 +1,7 @@
 import { PROTOCOLS, upstreamURL } from './router.mjs';
 import { assertProtocol } from './admin-keys.mjs';
 import { groupById, httpError, resolvedGroupById } from './admin-store.mjs';
-import { secretRedactor } from './secrets.mjs';
+import { resolvedCredentials, secretRedactor } from './secrets.mjs';
 import { cleanResponseJSON } from './response-privacy.mjs';
 import { catalogHeaders, catalogURL } from './admin-discovery.mjs';
 import { availableRoutes, isMergedGroup } from './merged-group.mjs';
@@ -104,13 +104,7 @@ export function createGroupTest({ store }) {
       const wireBody = await encodeUpstreamBody(JSON.stringify(payload), headers, resolvedRoute, resolvedGroup, snapshot.resolved.zstdRequestOrigins);
       requestInit = { method: 'POST', headers, body: wireBody, redirect: 'manual', signal: AbortSignal.timeout(30000) };
     }
-    const credentials = snapshot.resolved.groups.flatMap(group => [
-      group.upstreamApiKey, ...(group.apiKeys ?? []), ...(group.virtualApiKeys ?? []),
-      ...(group.upstreams ?? []).flatMap(upstream => upstream.apiKeys ?? []),
-      ...Object.values(group.routes ?? {}).map(item => item?.upstreamApiKey),
-      ...(group.models ?? []).flatMap(item => Object.values(item.routes ?? {}).map(route => route?.upstreamApiKey)),
-    ]).filter(value => typeof value === 'string');
-    const redact = secretRedactor(credentials);
+    const redact = secretRedactor(resolvedCredentials(snapshot.resolved));
     const started = Date.now();
     let response;
     try { response = await fetchWithFallback(fetch, endpoint, requestInit, getUpstreamFallbacks(snapshot.resolved)); }

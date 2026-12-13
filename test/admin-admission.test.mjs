@@ -224,12 +224,12 @@ test('a secondary listener shares cache without owning its timer lifecycle', asy
   assert.equal((await f.request('/api/auth/status')).status, 200);
 });
 
-test('audit is injected and unmanaged restart returns 409 without spawning services', async t => {
+test('admin activity is logged and unmanaged restart returns 409 without spawning services', async t => {
   const f = await fixture(t);
   await f.login();
-  const audit = await f.request('/api/audit');
+  const audit = await f.request('/api/logs?kind=admin');
   assert.equal(audit.status, 200);
-  assert.ok(audit.json.audit.some(event => event.action === 'auth.login'));
+  assert.ok(audit.json.items.some(event => event.action === 'auth.login'));
   const restart = await f.request('/api/service/restart', { method: 'POST', body: {} });
   assert.equal(restart.status, 409);
   assert.match(restart.json.error.message, /service.mjs/);
@@ -239,12 +239,12 @@ test('audit is injected and unmanaged restart returns 409 without spawning servi
 test('system handled successes explicitly return true instead of falling through', async t => {
   const f = await fixture(t);
   const system = createSystemRoutes({
-    store: f.store, audit: [], metrics: { snapshot: () => ({ recent: [] }) },
-    requestAudit: { snapshot: () => ({}) }, statePayload: async () => ({ ok: true }),
+    store: f.store, metrics: { snapshot: () => ({}) },
+    statePayload: async () => ({ ok: true }),
     runtimeInfo: () => ({}), currentAdminPort: () => 8788,
     incomingConfig: value => value, configWarnings: () => [],
   });
-  for (const path of ['/api/state', '/api/stats', '/api/audit', '/api/backups', '/api/requests', '/api/request-audit', '/api/settings', '/api/config/import']) {
+  for (const path of ['/api/state', '/api/stats', '/api/backups', '/api/settings', '/api/config/import']) {
     const body = path === '/api/config/import' ? { config: f.config, dryRun: true } : undefined;
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
     req.method = body === undefined ? 'GET' : 'POST'; req.headers = { 'content-type': 'application/json' };

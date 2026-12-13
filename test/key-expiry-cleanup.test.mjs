@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { openLogStore } from '../src/log-store.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -48,7 +50,46 @@ const g=group('ui',['mr-ui-expired'],['synthetic-direct']);g.virtualKeyMeta=meta
 });
 
 test('actual no-admin server schedules persistent MR deletion without touching its remaining direct key',async t=>{
-const dir=await mkdtemp(join(tmpdir(),'mr-cleanup-server-'));const path=join(dir,'config.json');const g=group('background',['mr-background'],['synthetic-direct']);g.virtualKeyMeta=meta('mr-background',new Date(Date.now()+1500).toISOString());await writeFile(path,JSON.stringify({host:'127.0.0.1',port:0,groups:[g]}),{mode:0o600});await cp(resolve('src'),join(dir,'src'),{recursive:true}); await cp(resolve('scripts/private-files.mjs'),join(dir,'scripts/private-files.mjs'));await writeFile(join(dir,'package.json'),JSON.stringify({type:'module',version:'test'}));const child=spawn(process.execPath,[join(dir,'src/server.mjs'),'--config',path,'--no-admin'],{cwd:dir,stdio:['ignore','pipe','pipe']});let output='',errors='';child.stderr.on('data',chunk=>errors+=chunk);let resolveRemoved,rejectRemoved;const removed=new Promise((resolve,reject)=>{resolveRemoved=resolve;rejectRemoved=reject});const timer=setTimeout(()=>rejectRemoved(new Error('cleanup not observed: '+output+' '+errors)),7000);t.after(async()=>{clearTimeout(timer);if(child.exitCode===null){child.kill('SIGTERM');await once(child,'exit')}});child.stdout.on('data',chunk=>{output+=chunk;for(const line of output.split(String.fromCharCode(10))){try{if(JSON.parse(line).event==='mr_keys_expired')resolveRemoved()}catch{}}});child.once('error',rejectRemoved);await removed;const raw=JSON.parse(await readFile(path,'utf8'));assert.deepEqual(raw.groups[0].virtualApiKeys,[]);assert.deepEqual(raw.groups[0].apiKeys,['synthetic-direct']);assert.equal(raw.groups[0].enabled,undefined);assert.equal((await readdir(join(dir,'run','backups'))).length,1);
+  const dir = await mkdtemp(join(tmpdir(), 'mr-cleanup-server-'));
+  const path = join(dir, 'config.json');
+  const g = group('background', ['mr-background'], ['synthetic-direct']);
+  g.virtualKeyMeta = meta('mr-background', new Date(Date.now() + 1500).toISOString());
+  await writeFile(path, JSON.stringify({ host: '127.0.0.1', port: 0, groups: [g] }), { mode: 0o600 });
+  await cp(resolve('src'), join(dir, 'src'), { recursive: true });
+  await cp(resolve('scripts/private-files.mjs'), join(dir, 'scripts/private-files.mjs'));
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ type: 'module', version: 'test' }));
+  const child = spawn(process.execPath, [join(dir, 'src/server.mjs'), '--config', path, '--no-admin'], {
+    cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = once(child, 'exit');
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.on('data', chunk => { output += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    await exited;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const deadline = Date.now() + 7000;
+  let raw;
+  do {
+    await delay(50);
+    raw = JSON.parse(await readFile(path, 'utf8'));
+  } while (raw.groups[0].virtualApiKeys.length && Date.now() < deadline && child.exitCode === null);
+  assert.deepEqual(raw.groups[0].virtualApiKeys, [], output);
+  assert.deepEqual(raw.groups[0].apiKeys, ['synthetic-direct']);
+  assert.equal(raw.groups[0].enabled, undefined);
+  assert.equal((await readdir(join(dir, 'run', 'backups'))).length, 1);
+  child.kill('SIGTERM');
+  assert.equal((await exited)[0], 0, output);
+  const logs = await openLogStore({ directory: join(dir, 'run', 'logs') });
+  try {
+    const { items } = await logs.query({ kind: 'admin' });
+    assert.equal(items.length, 1);
+    assert.equal(items[0].action, 'key.expire');
+    assert.equal(items[0].target, 'background/virtual/' + hashKey('mr-background'));
+    assert.doesNotMatch(output, /mr-background|mr_keys_expired/);
+  } finally { await logs.close(); }
 });
 
 test('expiry and replacement preserve manual disable', async t => {

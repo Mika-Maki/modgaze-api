@@ -8,6 +8,7 @@ import { loadTokenUsage, loadTokenBackups, loadGroupTokenUsage } from "./data.js
 import { renderGroupsPage, filterGroups } from "./views/groups.js";
 import { renderGroupDetailPage } from "./views/group-detail.js";
 import { renderKeysPage, filterKeys } from "./views/keys.js";
+import { renderLogsPage, mountLogs } from "./views/logs.js";
 import { renderSystemPage } from "./views/system.js";
 /* ---------------- routing / render ---------------- */
 function parseRoute() {
@@ -19,6 +20,7 @@ function parseRoute() {
     return { name: 'group', id: decodeURIComponent(parts[1]), tab: parts[2] || 'overview' };
   }
   if (parts[0] === 'keys') return { name: 'keys' };
+  if (parts[0] === 'logs' || (parts[0] === 'system' && parts[1] === 'audit')) return { name: 'logs' };
   if (parts[0] === 'system') return { name: 'system', tab: parts[1] || 'general' };
   return { name: 'overview' };
 }
@@ -44,7 +46,7 @@ function setShell(routeName) {
   const titles = {
     overview: 'Modgaze · 控制中枢', loading: 'Modgaze · 正在连接',
     groups: 'Modgaze · 上游分组', group: 'Modgaze · 分组详情',
-    keys: 'Modgaze · 本地密钥', system: 'Modgaze · 系统与维护',
+    logs: 'Modgaze · 日志', keys: 'Modgaze · 本地密钥', system: 'Modgaze · 系统与维护',
   };
   document.title = titles[routeName] || 'Modgaze · 控制中枢';
 }
@@ -74,6 +76,7 @@ function render({ focus = false } = {}) {
     case 'groups': html = renderGroupsPage(); break;
     case 'group': html = renderGroupDetailPage(); break;
     case 'keys': html = renderKeysPage(); break;
+    case 'logs': html = renderLogsPage(); break;
     case 'system': html = renderSystemPage(); break;
     case 'overview': html = renderHub(); break;
     default: html = renderHub();
@@ -102,6 +105,7 @@ function render({ focus = false } = {}) {
   if (app.route.name === 'overview') { mountHub(); void loadTokenUsage(); }
   else { cleanupOrbit(); stopEye(); standDownCrt(); }
   if (app.route.name === 'groups' || app.route.name === 'group') void loadGroupTokenUsage();
+  if (app.route.name === 'logs') mountLogs();
   if (app.route.name === 'system' && app.route.tab === 'backups') void loadTokenBackups();
   applyKeyReveals();
   filterGroups();

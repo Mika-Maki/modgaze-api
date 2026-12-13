@@ -22,7 +22,9 @@ import { isUsageLimited, forceChatStreamUsage } from './usage-policy.mjs';
 import { availableRoutes, isMergedGroup, poolEntries, validateMergedGroup, validateModelPool } from './merged-group.mjs';
 import { createMergedAffinity } from './merged-affinity.mjs';
 import { validateResourceReferences, rejectResourceQuery } from './resource-policy.mjs';
-import { normalizeAuditConfig, resolveAuditIp, createAuditObserver, extractSystemPrompt, createRequestAudit } from './request-audit.mjs';
+import { logConfigFrom } from './log-config.mjs';
+import { createUsageObserver } from './usage-observer.mjs';
+import { createRequestTrace } from './request-trace.mjs';
 
 export const PROTOCOLS = ['chat', 'responses', 'messages', 'embeddings', 'images', 'google'];
 const FORBIDDEN = ['base_url', 'baseURL', 'baseUrl', 'upstream_url', 'upstreamURL', 'api_base', 'api_key', 'apiKey', 'x-goog-api-key', 'x_goog_api_key'];
@@ -61,7 +63,9 @@ export function compileConfig(input) {
   config.ingressLimits = normalizeIngressLimits(config.ingressLimits);
   const ingressPeers = trustedProxyAddresses(config.ingressTrustedProxy);
   config.rateLimits = normalizeRateLimits(config.rateLimits);
-  config.audit = normalizeAuditConfig(config.audit);
+  config.logging = logConfigFrom(config);
+  delete config.audit;
+  delete config.accessLog;
   config.requestTimeoutMs = positive(config.requestTimeoutMs, 600000, 'requestTimeoutMs');
   config.upstreamTimeoutMs = positive(config.upstreamTimeoutMs, 120000, 'upstreamTimeoutMs');
   const keys = new Map();
@@ -346,7 +350,7 @@ async function checkTokenQuota(store, usageId, limits, deadline, res, billingLim
   }
 }
 
-async function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, onTerminalChatUsage, meteredRequestId, onDispatch, onStatus, replay, replayScope, replayAffinity, onFailure, onAccepted }) {
+async function proxy(req, res, target, body, route, group, key, protocol, config, anthropic, deadline, redact, { owner, model, instructionsEcho, observeId, deleted, markError, observeUsage, observeResponseState, onTerminalChatUsage, meteredRequestId, onDispatch, onStatus, replay, replayScope, replayAffinity, onFailure, onAccepted, trace, sentModel }) {
   const headers = { 'accept-encoding': 'identity' };
   const wireBody = await encodeUpstreamBody(body, headers, route, group, config.zstdRequestOrigins);
   if (res.destroyed || req.aborted) return;
@@ -358,6 +362,7 @@ async function proxy(req, res, target, body, route, group, key, protocol, config
   }
   if (headers['idempotency-key'] !== undefined) headers['idempotency-key'] = digest(JSON.stringify([owner, headers['idempotency-key']]));
   if (meteredRequestId) headers['x-request-id'] = meteredRequestId;
+  else if (trace && !connectionHeaders.has('x-request-id')) headers['x-request-id'] ??= trace.entry.requestId;
   for (const name of ['project', 'organization']) if (route[name] !== undefined) headers['openai-' + name] = route[name];
   const upstreamKey = route.upstreamApiKey ?? group.upstreamApiKey ?? key;
   const auth = route.auth ?? (protocol === 'messages' ? 'x-api-key' : protocol === 'google' ? 'x-goog-api-key' : 'bearer');
@@ -388,9 +393,13 @@ async function proxy(req, res, target, body, route, group, key, protocol, config
       outgoing.destroy();
       throw error;
     }
-    const finish = result => {
+    const attempt = trace?.beginAttempt({
+      destination, route, upstreamKey, backup: destination !== target, forwardedId: headers['x-request-id'], sentModel,
+    });
+    const finish = (result, error) => {
       if (finished) return;
       finished = true;
+      attempt?.finish(result, error);
       clearTimeout(timer);
       clearTimeout(connectTimer);
       res.off('close', disconnected);
@@ -401,12 +410,12 @@ async function proxy(req, res, target, body, route, group, key, protocol, config
     const disconnected = () => { outgoing.destroy(); incoming?.destroy(); finish(); };
     const failed = error => { if (finished) return;
       if (!incoming && canSwitch()) {
-        finish({fallback:true}); outgoing.destroy(); return;
+        finish({fallback:true}, error); outgoing.destroy(); return;
       }
       if (reportFailure(false) && !res.headersSent && !res.destroyed && !req.aborted && Date.now() < deadline) {
-        finish({retry:true}); outgoing.destroy(); incoming?.destroy(); return;
+        finish({retry:true}, error); outgoing.destroy(); incoming?.destroy(); return;
       }
-      markError(error); sendError(res, error, anthropic); outgoing.destroy(); incoming?.destroy(); finish();
+      markError(error); sendError(res, error, anthropic); outgoing.destroy(); incoming?.destroy(); finish(undefined, error);
     };
     res.on('close', disconnected);
     outgoing.on('error', () => { if (!finished) failed(fail(502, 'Upstream connection failed', 'api_error')); });
@@ -422,6 +431,7 @@ async function proxy(req, res, target, body, route, group, key, protocol, config
       clearTimeout(connectTimer);
       incoming = upstream;
       if (finished) { upstream.destroy(); return; }
+      attempt?.headers(upstream);
       if (unavailableStatus(upstream.statusCode) && canSwitch()) {
         finish({fallback:true}); upstream.destroy(); outgoing.destroy(); return;
       }
@@ -467,13 +477,21 @@ async function proxy(req, res, target, body, route, group, key, protocol, config
       const provenance = observeId && upstream.statusCode >= 200 && upstream.statusCode < 300 ? [createResponseObserver(media, observeId)] : [];
       const replayObserver = replayScope && upstream.statusCode >= 200 && upstream.statusCode < 300 ? replay.observe(replayScope, protocol, media, {affinityScope:replayAffinity}) : null;
       const observeMeteredChat = onTerminalChatUsage && upstream.statusCode >= 200 && upstream.statusCode < 300;
-      if (observeMeteredChat) provenance.push(createAuditObserver(media, observeUsage, { tokenUsage:true, protocol, onTerminalChatUsage }));
+      if (observeMeteredChat) provenance.push(createUsageObserver(media, observeUsage, {
+        protocol, onTerminalChatUsage, onMetadata: trace?.observeMetadata,
+      }));
+      // Converted responses can contain synthetic IDs and model names. Only
+      // use the original provider document for the log's provenance fields.
+      if (compat && trace && !observeMeteredChat) provenance.push(createUsageObserver(media, undefined, {
+        protocol, onMetadata: trace.observeMetadata,
+      }));
       const observers = [];
-      if (isMergedGroup(group) && upstream.statusCode >= 200 && upstream.statusCode < 300) observers.push(createAuditObserver(contentType, undefined, {onProtocolError: () => {
+      if (isMergedGroup(group) && upstream.statusCode >= 200 && upstream.statusCode < 300) observers.push(createUsageObserver(contentType, undefined, {onProtocolError: () => {
         reportFailure(false);
         markError(fail(502, 'Upstream protocol error', 'api_error'));
       }}));
-      if (observeUsage && !observeMeteredChat) observers.push(createAuditObserver(contentType, observeUsage, { tokenUsage: true, protocol,
+      if (observeUsage && !observeMeteredChat) observers.push(createUsageObserver(contentType, observeUsage, { protocol,
+        onMetadata: compat ? undefined : trace?.observeMetadata,
         onResponseState: upstream.statusCode >= 200 && upstream.statusCode < 300 ? observeResponseState : undefined }));
       const privacy = responsePrivacyStream(contentType, config.maxResponseBytes, instructionsEcho, {
         preserveProtocolPayloads: ['responses','messages'].includes(protocol) && upstream.statusCode >= 200 && upstream.statusCode < 300,
@@ -532,7 +550,7 @@ function applyTimeouts(server, config) {
   server.headersTimeout = Math.min(60000, config.requestTimeoutMs);
 }
 
-export function createRouter(input, { logger = () => {}, onRequest, onAudit, tokenUsageStore, responseScope = createResponseScope(), onResponseScopeError = () => console.error(JSON.stringify({ event: 'response_scope_error' })), onTokenUsageError = () => console.error(JSON.stringify({ event: 'token_usage_error' })) } = {}) {
+export function createRouter(input, { onRequest, logStore, tokenUsageStore, responseScope = createResponseScope(), onResponseScopeError = () => console.error(JSON.stringify({ event: 'response_scope_error' })), onTokenUsageError = () => console.error(JSON.stringify({ event: 'token_usage_error' })) } = {}) {
   const replay = createReasoningReplay();
   let state = compileState(input);
   // Keep the current successful credential. Only a failure advances the pool;
@@ -554,8 +572,6 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     usageUnavailable = true;
     try { onTokenUsageError(); } catch {}
   }
-  const requestAudit = createRequestAudit();
-  requestAudit.configure(state.config.audit);
   // Keep admission/RPM and ownership state across reload; never infer old owners.
   const ingressLimiter = createRequestLimiter();
   const limiter = createRequestLimiter();
@@ -580,6 +596,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     const { config, keys, redact } = snapshot;
     const requestId = randomUUID();
     const started = Date.now();
+    const trace = logStore ? createRequestTrace(req, requestId, started, config, redact) : null;
     let protocol;
     let groupId = null;
     let ledgerIdentity;
@@ -595,24 +612,23 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     let dispatched = false, upstreamStatus;
     let affinityRequested = false;
     let requestBytes = 0, restoredBytes = 0, upstreamBytes = 0, logBodyBudget = false;
-    function settleChat(outcome) {
+    async function settleChat(outcome) {
       try {
-        Promise.resolve(tokenUsageStore.finishChatStream({requestId, outcome, usage:terminalChatUsage})).then(result => {
-          const usageStatus = {completed:'reported', missing_usage:'missing', interrupted:'interrupted'}[result?.state ?? outcome];
-          if (usageStatus) {
-            try { logger({event:'chat_usage', request_id:requestId, key:usageKeyId.slice(0,16), usage_status:usageStatus}); } catch {}
-          }
-        }).catch(usageFailed);
-      } catch { usageFailed(); }
+        const result = await tokenUsageStore.finishChatStream({
+          requestId, outcome, usage: terminalChatUsage, ...(trace && { includeReceipt: true }),
+        });
+        const state = result?.state ?? outcome;
+        if (result?.found === false) return { state: 'unlinked' };
+        return result?.receipt ?? { state, pricing: requestPricing, pending: ['missing_usage', 'interrupted'].includes(state) };
+      } catch { usageFailed(); return { state: 'failed', pricing: requestPricing }; }
     }
-    const auditFields = {};
-    if (config.audit.enabled && config.audit.fields.requestIp) auditFields.requestIp = resolveAuditIp(req, config.audit);
     let releaseIngress;
     let release;
     let terminal = false;
     let terminalError;
     const markError = error => { terminalError ??= error; };
     res.setHeader('x-request-id', requestId);
+    res.setHeader('x-amerge-request-id', requestId);
     // finish and close can both fire. Every request releases and reports once,
     // including clients that disconnect before a response has been generated.
     const finalize = () => {
@@ -623,34 +639,60 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       const aborted = !res.writableFinished && !terminalError;
       const status = aborted ? 499 : terminalError?.status ?? res.statusCode;
       const outcome = aborted ? 'aborted' : terminalError?.type ?? (status >= 400 ? 'error' : 'success');
-      const duration = Date.now() - started;
+      const time = Date.now();
+      const duration = time - started;
+      let settlement, completion;
       if (chatAdmitted) {
-        if (!dispatched || (upstreamStatus >= 400 && upstreamStatus < 500)) settleChat('rejected');
-        else if (!res.writableFinished || terminalError || !(upstreamStatus >= 200 && upstreamStatus < 300)) settleChat('interrupted');
-        else settleChat(terminalChatUsage ? 'completed' : 'missing_usage');
+        if (!dispatched || (upstreamStatus >= 400 && upstreamStatus < 500)) settlement = settleChat('rejected');
+        else if (!res.writableFinished || terminalError || !(upstreamStatus >= 200 && upstreamStatus < 300)) settlement = settleChat('interrupted');
+        else settlement = settleChat(terminalChatUsage ? 'completed' : 'missing_usage');
       } else if (!meteredChat && tokenUsageStore && usageKeyId && observedUsage && persistUsage) {
         const usage = Object.fromEntries(['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens']
           .filter(field => Object.hasOwn(observedUsage, field)).map(field => [field, observedUsage[field]]));
         if (Object.keys(usage).length) {
-          try { Promise.resolve(tokenUsageStore.record({ requestId, keyId: usageKeyId, group: groupId, groupUsageIdentity: ledgerIdentity, usage, ...(requestPricing ? { pricing: requestPricing } : {}), ...(responseUsageKey ? { responseKey: responseUsageKey } : {}), time: Date.now() })).catch(usageFailed); }
-          catch { usageFailed(); }
+          try {
+            settlement = Promise.resolve(tokenUsageStore.record({
+              requestId, keyId: usageKeyId, group: groupId, groupUsageIdentity: ledgerIdentity, usage, time,
+              ...(requestPricing && { pricing: requestPricing }), ...(responseUsageKey && { responseKey: responseUsageKey }),
+              ...(trace && { includeReceipt: true }),
+            })).then(result => result?.receipt).catch(() => { usageFailed(); return { state: 'failed' }; });
+          } catch { usageFailed(); settlement = { state: 'failed' }; }
         }
       }
-      if (responseUsageKey && observedResponseState && typeof tokenUsageStore?.completeResponse === 'function') {
-        try { Promise.resolve(tokenUsageStore.completeResponse({ responseKey: responseUsageKey, ...observedResponseState })).catch(usageFailed); }
-        catch { usageFailed(); }
+      if (responseUsageKey && (observedResponseState || trace) && typeof tokenUsageStore?.completeResponse === 'function') {
+        try {
+          completion = Promise.resolve(tokenUsageStore.completeResponse({
+            responseKey: responseUsageKey, ...observedResponseState, ...(trace && { includeReceipt: true }),
+          })).catch(() => { usageFailed(); return { completionFailed: true }; });
+        } catch { usageFailed(); completion = { completionFailed: true }; }
       }
-      try { logger({ event: 'request', request_id: requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, duration_ms: duration,
-        ...(logBodyBudget ? { request_bytes:requestBytes, restored_bytes:restoredBytes, upstream_bytes:upstreamBytes, request_expansion_limit:config.maxBodyBytes } : {}),
-        ...(affinityRequested ? { affinity_entries:mergedAffinity.size, affinity_rejected_before_send:Number(!dispatched), affinity_capacity_rejections:mergedAffinity.capacityRejections } : {}),
-      }); } catch {}
+      if (trace) {
+        const record = trace.finish({
+          time, protocol: protocol ?? 'local', status, outcome, durationMs: duration, usage: observedUsage,
+          responseStatus: observedResponseState?.status, sentStatus: res.headersSent ? res.statusCode : null,
+        });
+        if (!state.config.logging.requestIp) {
+          delete record.requestIp;
+          delete record.ipSource;
+        }
+        if (logBodyBudget) record.bodyBytes = { request: requestBytes, restored: restoredBytes, upstream: upstreamBytes, limit: config.maxBodyBytes };
+        if (affinityRequested) record.affinity = {
+          entries: mergedAffinity.size, rejectedBeforeSend: !dispatched, capacityRejections: mergedAffinity.capacityRejections,
+        };
+        const billing = Promise.all([settlement, completion]).then(([receipt, lifecycle]) => {
+          let state = receipt?.state;
+          if (lifecycle?.completionFailed) state = 'failed';
+          if (!state) {
+            if (lifecycle?.pending) state = 'pending';
+            else if (!dispatched || status >= 400 || ['failed', 'cancelled'].includes(observedResponseState?.status) ||
+                req.method === 'DELETE' || record.endpoint?.endsWith('/input_items')) state = 'not_billed';
+            else state = observedUsage ? 'unlinked' : 'missing_usage';
+          }
+          return { pricing: requestPricing ?? null, ...receipt, ...lifecycle, state };
+        });
+        logStore.recordRequest(record, billing);
+      }
       try { onRequest?.({ requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, durationMs: duration, group: groupId, model: modelId, auth: authKind }); } catch {}
-      if (config.audit.enabled) {
-        if (config.audit.fields.model) auditFields.model = modelId == null ? null : redact.text(modelId);
-        if (config.audit.fields.group) auditFields.group = groupId == null ? null : redact.text(groupId);
-        const entry = requestAudit.record({ time: Date.now(), requestId, method: req.method, protocol: protocol ?? 'local', status, outcome, durationMs: duration, ...auditFields }, config.audit);
-        if (entry) { try { onAudit?.(entry); } catch {} }
-      }
     };
     res.once('finish', finalize);
     res.once('close', finalize);
@@ -673,13 +715,16 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       // Never route a normalized dot-segment, escaped separator or authority-form target.
       const rawPath = req.url.split('?')[0];
       if (!rawPath.startsWith('/') || rawPath.startsWith('//') || rawPath !== url.pathname || /%2f|%5c/i.test(rawPath) && rawPath.startsWith('/v1beta/')) throw fail(400, 'Invalid request path');
-      if (req.method === 'GET' && url.pathname === '/healthz') { json(res, 200, { status: 'ok' }); return; }
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        if (trace) trace.entry.endpoint = '/healthz';
+        json(res, 200, { status: 'ok' }); return;
+      }
       const { group, key, keyHash, usageId, tokenLimits, billingLimits } = authenticate(req, keys);
       groupId = group.id;
       ledgerIdentity = group.groupUsageIdentity;
       authKind = group.virtualApiKeys.includes(key) ? 'virtual' : 'apiKey';
       usageKeyId = usageId;
-      if (config.audit.enabled && config.audit.fields.key) auditFields.key = keyHash.slice(0, 16);
+      trace?.identify(group, authKind, keyHash);
       const owner = digest(JSON.stringify([group.id, keyHash]));
       affinityRequested = isMergedGroup(group) && req.headers['idempotency-key'] !== undefined;
       const limits = config.rateLimits.api;
@@ -698,6 +743,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       }
       if (req.method !== 'POST' && (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'])) throw fail(400, 'This endpoint does not accept a request body');
       if (req.method === 'GET' && url.pathname === '/v1/models') {
+        if (trace) trace.entry.endpoint = '/v1/models';
         const data = group.models.map(model => JSON.parse(redact.text(JSON.stringify(modelMetadata(model, group)))));
         json(res, 200, { object: 'list', data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null }); return;
       }
@@ -707,10 +753,13 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         const model = group.modelIndex.get(id);
         if (!model) throw fail(404, 'Model not available for this API key', 'not_found_error');
         modelId = model.id;
+        trace?.endpoint('/v1/models/:id', { protocol: 'local' }, null, modelId);
         json(res, 200, JSON.parse(redact.text(JSON.stringify(modelMetadata(model, group))))); return;
       }
       const endpoint = endpointFor(req.method, url.pathname);
       protocol = endpoint.protocol;
+      const resourceId = endpoint.needsModel ? undefined : url.pathname.split('/')[3];
+      trace?.endpoint(url.pathname, endpoint, null, null, resourceId);
       let body;
       let model;
       let parsed;
@@ -725,6 +774,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
             if (protocol === 'google' && Object.hasOwn(parsed, 'model')) throw fail(400, 'Google model is specified in the URL');
             const requestedModel = endpoint.model ?? parsed.model;
             if (typeof requestedModel !== 'string' || !requestedModel) throw fail(400, 'model must be a non-empty string');
+            trace?.endpoint(url.pathname, endpoint, parsed, requestedModel);
             model = group.modelIndex.get(requestedModel);
             if (!model) throw fail(404, 'Model not available for this API key', 'not_found_error');
             modelId = model.id;
@@ -736,17 +786,16 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         }
       }
       let instructionsEcho;
-      let resourceId;
       let route;
       const replayRequest = endpoint.needsModel && ['/v1/responses','/v1/messages','/v1/chat/completions'].includes(url.pathname);
       const replayAffinity = replayRequest && isMergedGroup(group) ? digest(JSON.stringify([owner, model.id, model.upstreamModel, protocol])) : null;
       const toolScope = replayAffinity ? replay.route(replayAffinity, protocol, parsed) : null;
       if (!endpoint.needsModel) {
-        resourceId = url.pathname.split('/')[3];
         const binding = scopeCall('require', owner, resourceId);
         instructionsEcho = binding.instructionsEcho;
         model = group.modelIndex.get(binding.modelId);
         modelId = model?.id ?? null;
+        trace?.endpoint(url.pathname, endpoint, parsed, modelId, resourceId);
         route = selectRoute(model, group, protocol, binding.fingerprint, key);
         if (!route || routeFingerprint(route, group, key) !== binding.fingerprint) throw fail(404, 'Response not available for this API key and route', 'not_found_error');
       } else if (protocol === 'responses' && typeof parsed?.previous_response_id === 'string') {
@@ -818,10 +867,6 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
           }
         }
         body = Buffer.from(wire);
-        if (config.audit.enabled && config.audit.fields.systemPrompt) {
-          const prompt = extractSystemPrompt(parsed, protocol);
-          auditFields.systemPrompt = prompt == null ? null : redact.text(prompt).slice(0, config.audit.maxPromptChars);
-        }
       }
       if (res.destroyed || req.aborted) return;
       // Retrieval/cancel does not admit another generation. Keep it available
@@ -859,6 +904,7 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
       }
       const result = await proxy(req, res, upstreamURL(route.baseURL, path, search), body, route, group, key, protocol, config, anthropic, deadline, redact, {
         owner, model, instructionsEcho, markError, replay, replayScope, replayAffinity,
+        trace, sentModel: protocol === 'google' ? (model.upstreamModel ?? model.id).replace(/^models\//, '') : parsed?.model,
         meteredRequestId:meteredChat ? requestId : undefined,
         onTerminalChatUsage:meteredChat ? usage => { terminalChatUsage = usage; } : undefined,
         onDispatch: bytes => {
@@ -879,13 +925,9 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
         },
         onAccepted: attempt && replayScope && originReplayScope && body ? () => replay.adopt(replayScope, protocol, JSON.parse(body), {affinityScope:replayAffinity, rebindFrom:originReplayScope}) : undefined,
         observeResponseState: state => { observedResponseState = state; },
-        observeUsage: tokenUsageStore || (config.audit.enabled && ['inputTokens', 'outputTokens', 'reasoningTokens'].some(field => config.audit.fields[field])) ? usage => {
-          observedUsage = usage;
-          for (const field of ['inputTokens', 'outputTokens', 'reasoningTokens']) {
-            if (config.audit.fields[field] && Object.hasOwn(usage, field)) auditFields[field] = usage[field];
-          }
-        } : undefined,
+        observeUsage: tokenUsageStore || trace ? usage => { observedUsage = usage; } : undefined,
         observeId: protocol === 'responses' && url.pathname === '/v1/responses' ? id => {
+          trace?.observeResponseId(id);
           scopeCall('remember', owner, id, { modelId: model.id, fingerprint, instructionsEcho });
           if (typeof tokenUsageStore?.bindResponse === 'function' && !responseUsageKey) {
             responseUsageKey = digest(JSON.stringify([owner, id, fingerprint]));
@@ -901,7 +943,6 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
   });
   applyTimeouts(server, state.config);
   server.keepAliveTimeout = 5000;
-  server.requestAudit = requestAudit;
   // In-flight requests retain their immutable routing/credential snapshot.
   server.reload = nextInput => {
     const next = compileState(nextInput, state);
@@ -910,7 +951,6 @@ export function createRouter(input, { logger = () => {}, onRequest, onAudit, tok
     for (const cursorKey of poolCursors.keys()) {
       if (!rotations.has(cursorKey)) poolCursors.delete(cursorKey);
     }
-    requestAudit.configure(next.config.audit);
     applyTimeouts(server, next.config);
     return { groups: next.config.groups.length, models: next.config.groups.reduce((total, group) => total + group.models.length, 0), compiled: next.config };
   };

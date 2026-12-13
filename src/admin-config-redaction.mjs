@@ -48,13 +48,12 @@ const limits = fields('maxConcurrent', 'rpm', 'perIpMaxConcurrent', 'perIpRpm');
 const tls = { ...fields('enabled', 'host', 'port'), allowedHosts: [scalar] };
 const proxy = { header: scalar, addresses: [scalar] };
 const config = {
-  ...fields('host', 'port', 'adminHost', 'adminPort', 'adminPublicOrigin', 'accessLog', 'maxBodyBytes',
+  ...fields('host', 'port', 'adminHost', 'adminPort', 'adminPublicOrigin', 'maxBodyBytes',
     'maxResponseBytes', 'upstreamTimeoutMs', 'requestTimeoutMs'),
   adminAllowedHosts: [scalar], adminTrustedProxy: proxy, ingressTrustedProxy: proxy, ingressLimits: limits,
   rateLimits: { api: fields(...Object.keys(RATE_LIMIT_DEFAULTS.api)), admin: fields(...Object.keys(RATE_LIMIT_DEFAULTS.admin)) },
   https: tls, adminHttps: tls, groups: [group],
-  audit: { ...fields('enabled', 'ipSource', 'maxEntries', 'maxPromptChars'), trustedProxies: [scalar],
-    fields: fields('requestIp', 'inputTokens', 'outputTokens', 'systemPrompt', 'reasoningTokens', 'model', 'group', 'key') },
+  logging: { ...fields('requestIp', 'ipSource'), trustedProxies: [scalar] },
 };
 
 export function redactedConfig(raw, { historical = false } = {}) {

@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
 
-function canonicalIP(value) {
+export function canonicalIP(value) {
   if (typeof value !== 'string' || value.includes('%')) return null;
   const family = isIP(value);
   if (family === 4) return value;

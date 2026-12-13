@@ -7,7 +7,10 @@ const counters = ['input_tokens', 'prompt_tokens', 'output_tokens', 'completion_
   'prompt_tokens_details.cached_tokens', 'output_tokens_details.reasoning_tokens', 'completion_tokens_details.reasoning_tokens'];
 const google = ['promptTokenCount', 'prompt_token_count', 'candidatesTokenCount', 'candidates_token_count',
   'cachedContentTokenCount', 'cached_content_token_count', 'thoughtsTokenCount', 'thoughts_token_count', 'totalTokenCount', 'total_token_count'];
-const leaves = new Set(['type', 'status', 'response.status', ...['', 'usage.', 'response.usage.', 'message.usage.'].flatMap(p => counters.map(k => p + k)),
+const leaves = new Set(['type', 'status', 'response.status', 'object', 'id', 'response.id', 'message.id',
+  'model', 'response.model', 'message.model', 'modelVersion', 'model_version', 'responseId', 'response_id',
+  'error.code', 'error.type', 'response.error.code', 'response.error.type',
+  ...['', 'usage.', 'response.usage.', 'message.usage.'].flatMap(p => counters.map(k => p + k)),
   ...['usageMetadata.', 'usage_metadata.'].flatMap(p => google.map(k => p + k))]);
 const prefixes = new Set(['']);
 for (const path of leaves) { const parts = path.split('.'); while (parts.length) { prefixes.add(parts.join('.')); parts.pop(); } }
